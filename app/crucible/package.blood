@@ -10,7 +10,7 @@ Package {
         Dep { name: "crucible_thermo" }
         Dep { name: "crucible_electronics" }
         Dep { name: "crucible_aero_blast" }
-        Dep { name: "crucible_render" }
+        Dep { name: "crucible_render", allow_ffi: true }
         Dep { name: "crucible_modes" }
     ]
 }

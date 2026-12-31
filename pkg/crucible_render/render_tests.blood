@@ -1,0 +1,60 @@
+namespace crucible_render
+
+test "wgpu-native HD PBR renderer boots, renders scene, and hot-swaps live settings with zero restart" {
+    provide { R3dNative } {
+        let .Some(ren) = Renderer3D.open() else { assert false; return }
+        let reg = crucible_materials.MaterialRegistry.default()
+        let .Some(brick) = reg.get_props(crucible_materials.MAT_CLAY_BRICK) else { assert false; return }
+        let .Some(steel) = reg.get_props(crucible_materials.MAT_STEEL_S355) else { assert false; return }
+
+        let insts: Vec<R3dInstance> = []
+        let slots: Vec<u32> = []
+        insts.push(make_ground_instance(0.0)); slots.push(MESH_GROUND)
+        insts.push(make_body_instance(math.DVec3.new(0.0, 0.6, 0.0), math.DQuat.IDENTITY, math.Vec3.new(0.8, 0.6, 0.5), brick, 293.15, 0.0, 0.0, 0.2, -5.0e5, 0.0))
+        slots.push(MESH_BOX)
+        insts.push(make_body_instance(math.DVec3.new(1.5, 0.9, 0.0), math.DQuat.IDENTITY, math.Vec3.new(0.5, 0.5, 0.5), steel, 1450.0, 12.0, 45.0, 0.85, 2.0e8, 0.0))
+        slots.push(MESH_SPHERE)
+
+        let parts: Vec<R3dParticle> = [
+            R3dParticle { px: 1.5, py: 1.8, pz: 0.0, size_m: 0.45, kind_f32: 0.0, age_frac: 0.2, temp_k: 2600.0, pad: 0.0 }
+        ]
+
+        let cam = OrbitCamera.default()
+        let settings = GraphicsSettings { render_scale: 1.0, shadow_res: 512u32, msaa_samples: 1u32, procedural_detail: 3u32, overlay_mode: .Pbr }
+        let w: u32 = 320u32
+        let h: u32 = 180u32
+        let bgra: buf<u8> = std.buf.filled<u8>((w * h * 4u32).to_u64(), 0u8)
+
+        // Frame 1: Standard HD PBR
+        let cfg1 = build_frame_config(cam, settings, w, h, 0.1)
+        let ok1 = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut bgra, 0u64, (w * h * 4u32).to_u64())
+            ren.render_frame(cfg1, insts.view_of(), slots.view_of(), parts.view_of(), mut dst)
+        }
+        assert ok1
+
+        // Verify non-blank rich pixel variance (sky + lit brick + glowing steel!)
+        let lit_pixels: u64 = 0
+        for p in 0..(w * h).to_u64() {
+            let b = bgra.get(p * 4)
+            let g = bgra.get(p * 4 + 1)
+            let r = bgra.get(p * 4 + 2)
+            if r > 40u8 || g > 40u8 || b > 40u8 { lit_pixels += 1 }
+        }
+        assert lit_pixels > 20000
+
+        // Frame 2: Hot-swap live graphics settings (MSAA 4x, shadow 1024, Thermal IR overlay, 0.75 render scale) with ZERO restart!
+        settings.msaa_samples = 4u32
+        settings.shadow_res = 1024u32
+        settings.render_scale = 0.75
+        settings.overlay_mode = .ThermalIr
+        settings.bloom_intensity = 1.1
+        let cfg2 = build_frame_config(cam, settings, w, h, 0.25)
+        let ok2 = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut bgra, 0u64, (w * h * 4u32).to_u64())
+            ren.render_frame(cfg2, insts.view_of(), slots.view_of(), parts.view_of(), mut dst)
+        }
+        assert ok2
+        ren.close()
+    }
+}
