@@ -1,0 +1,87 @@
+namespace crucible_electronics
+
+test "MNA solver matches exact Ohm law voltage divider" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let w = crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
+    let tf = crucible_thermo.ThermoField.new(crucible_thermo.ThermoConfig {})
+    let cw = CircuitWorld.new(3u32) // 0=GND, 1=VBUS, 2=MID
+    let _ = cw.add_component("BAT1", 1u32, 0u32, .LiPoBattery { cells: 3u32, capacity_mah: 2200.0, soc: 1.0, esr_ohm: 0.001 }, -1i32)
+    let _ = cw.add_component("R1", 1u32, 2u32, .Resistor { r_ohm: 100.0, max_power_w: 10.0 }, -1i32)
+    let _ = cw.add_component("R2", 2u32, 0u32, .Resistor { r_ohm: 100.0, max_power_w: 10.0 }, -1i32)
+
+    cw.step(mut w, mut tf, 0.01, reg)
+    // 3S full LiPo = 12.6 V -> midpoint must be exactly 6.3 V!
+    assert std.f64.abs(cw.node_voltages[1] - 12.6) < 0.02
+    assert std.f64.abs(cw.node_voltages[2] - 6.3) < 0.02
+}
+
+test "overloaded PCB copper trace heats and fuses open" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let w = crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
+    let tf = crucible_thermo.ThermoField.new(crucible_thermo.ThermoConfig {})
+    let cw = CircuitWorld.new(2u32)
+    let board = PcbBoard.new("test_pcb", 50.0, 50.0, 1.6)
+    // Very thin 0.1 mm, 0.5 oz copper trace shorted across a 4S LiPo!
+    let tid = board.add_trace(1u32, 0u32, .Top, 5.0, 10.0, 35.0, 10.0, 0.1, 0.5)
+    cw.boards.push(move board)
+    let _ = cw.add_component("BAT", 1u32, 0u32, .LiPoBattery { cells: 4u32, capacity_mah: 1500.0, soc: 1.0, esr_ohm: 0.02 }, -1i32)
+    let _ = cw.add_component("TR1", 1u32, 0u32, .PcbTraceLink { board_idx: 0u32, trace_idx: tid }, -1i32)
+
+    for _ in 0..30u64 {
+        cw.step(mut w, mut tf, 0.02, reg)
+    }
+    assert cw.boards[0].traces[0].fused
+    assert cw.blown_count >= 1
+}
+
+test "armed MOSFET fires electric blasting-cap igniter into C4 body" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let w = crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
+    let c4_id = w.spawn_body("c4_block", crucible_materials.MAT_C4_RDX, .Box { half: math.DVec3.splat(0.04) }, math.DVec3.new(0.0, 1.0, 0.0), math.DQuat.IDENTITY, false, reg)
+    let tf = crucible_thermo.ThermoField.new(crucible_thermo.ThermoConfig {})
+
+    // Nodes: 0=GND, 1=V_LIPO, 2=DRAIN (between igniter & MOSFET), 3=MOSFET_GATE
+    let cw = CircuitWorld.new(4u32)
+    let _ = cw.add_component("BAT", 1u32, 0u32, .LiPoBattery { cells: 4u32, capacity_mah: 1500.0, soc: 1.0, esr_ohm: 0.03 }, -1i32)
+    let _ = cw.add_component("IGN1", 1u32, 2u32, .ElectricIgniter { r_bridge: 1.8, thermal_mass_j_k: 0.008, fire_temp_k: 650.0, target_body_id: c4_id.to_i32(), fired: false }, -1i32)
+    let _ = cw.add_component("Q_FIRE", 2u32, 0u32, .MosfetN { gate_net: 3u32, v_th: 2.5, r_ds_on: 0.02, max_i: 30.0 }, -1i32)
+
+    // Safe state (gate = 0V): igniter stays cold & unfired
+    cw.set_forced_voltage(3u32, 0.0)
+    cw.step(mut w, mut tf, 0.05, reg)
+    assert cw.igniter_fired_bodies.len() == 0
+
+    // Fire state (gate = 5V): MOSFET closes, bridgewire heats past 650K and fires!
+    cw.set_forced_voltage(3u32, 5.0)
+    let fired = false
+    for _ in 0..10u64 {
+        cw.step(mut w, mut tf, 0.02, reg)
+        if cw.igniter_fired_bodies.len() > 0 { fired = true }
+    }
+    assert fired
+}
+
+test "sandboxed Lua MCU firmware computes valid quad PWM and catches infinite loop budget" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let w = crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
+    let drone = w.spawn_body("drone", crucible_materials.MAT_CARBON_FIBER, .Box { half: math.DVec3.new(0.15, 0.03, 0.15) }, math.DVec3.new(0.0, 1.0, 0.0), math.DQuat.IDENTITY, false, reg)
+    let cw = CircuitWorld.new(3u32)
+    let m0 = cw.add_component("ESC1", 1u32, 0u32, .EscMotor { kv_rpm_v: 2300.0, winding_r: 0.08, pwm_duty: 0.0, rpm: 0.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: -1i32 }, -1i32)
+    let m1 = cw.add_component("ESC2", 1u32, 0u32, .EscMotor { kv_rpm_v: 2300.0, winding_r: 0.08, pwm_duty: 0.0, rpm: 0.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: -1i32 }, -1i32)
+    let m2 = cw.add_component("ESC3", 1u32, 0u32, .EscMotor { kv_rpm_v: 2300.0, winding_r: 0.08, pwm_duty: 0.0, rpm: 0.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: -1i32 }, -1i32)
+    let m3 = cw.add_component("ESC4", 1u32, 0u32, .EscMotor { kv_rpm_v: 2300.0, winding_r: 0.08, pwm_duty: 0.0, rpm: 0.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: -1i32 }, -1i32)
+
+    let fc = FlightController.new(drone, [m0, m1, m2, m3], 2u32)
+    fc.use_lua_firmware = true
+    let rc = RcInput { throttle: 0.5, armed: true, detonate_trigger: true, target_altitude_m: 3.0 }
+    let out = fc.step(w, mut cw, rc, 0.016)
+    assert fc.last_lua_error == ""
+    assert out.pwm_fl > 0.5 && out.pwm_fr > 0.5
+    assert out.detonator_gate_v == 5.0
+
+    // Infinite-loop hostile script must fail safely on step budget with 0 throttle & 0 detonator gate!
+    fc.lua_source = "while true do end"
+    let bad = fc.step(w, mut cw, rc, 0.016)
+    assert fc.last_lua_error.len() > 0
+    assert bad.pwm_fl == 0.0 && bad.detonator_gate_v == 0.0
+}

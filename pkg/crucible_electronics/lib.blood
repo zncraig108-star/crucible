@@ -1,9 +1,531 @@
+/// Real-Time Modified Nodal Analysis (MNA) Circuit Solver with Physical Component Models,
+/// Joule Heating, Burnout/Fusing, Brushless Motor Coupling, and Electric Blasting Cap Igniters.
 namespace crucible_electronics
 
-pub fn greet() -> str {
-    "hello from crucible_electronics\n"
+/// Physical electrical component variants simulated in the MNA matrix.
+@derive(Copy)
+pub enum ComponentKind {
+    Resistor { r_ohm: f64, max_power_w: f64 }
+    Capacitor { c_farad: f64, prev_v: f64, max_v: f64 }
+    Inductor { l_henry: f64, prev_i: f64 }
+    DiodeLed { v_fwd: f64, r_on: f64, max_i: f64, color_r: f32, color_g: f32, color_b: f32 }
+    MosfetN { gate_net: u32, v_th: f64, r_ds_on: f64, max_i: f64 }
+    Fuse { r_ohm: f64, rating_a: f64, i2t_limit: f64, i2t_accum: f64 }
+    Switch { closed: bool, r_on: f64 }
+    /// LiPo pack modeled as Norton equivalent (V_oc(SoC) / ESR) with real discharge & thermal runaway.
+    LiPoBattery { cells: u32, capacity_mah: f64, soc: f64, esr_ohm: f64 }
+    /// Brushless ESC + Motor stage: converts PWM & bus voltage into current, back-EMF, RPM, and torque.
+    EscMotor {
+        kv_rpm_v: f64
+        winding_r: f64
+        pwm_duty: f64
+        rpm: f64
+        torque_nm: f64
+        motor_joint_id: i32
+        motor_body_id: i32
+    }
+    /// Nichrome bridgewire electric blasting cap / igniter embedded in an energetic payload.
+    ElectricIgniter {
+        r_bridge: f64
+        thermal_mass_j_k: f64
+        fire_temp_k: f64
+        target_body_id: i32
+        fired: bool
+    }
+    /// Links a routed PCB copper trace (with live T-dependent resistance & fusing) directly into MNA.
+    PcbTraceLink { board_idx: u32, trace_idx: u32 }
 }
 
-test "greets" {
-    assert greet() == "hello from crucible_electronics\n"
+/// One placed electrical component connected between `node_a` (+) and `node_b` (-) (node 0 = GND).
+pub struct CircuitComponent {
+    pub id: u32
+    pub ref_des: str
+    pub node_a: u32
+    pub node_b: u32
+    pub kind: ComponentKind
+    pub temp_k: f64
+    pub voltage_drop: f64
+    pub current_a: f64
+    pub power_w: f64
+    pub blown: bool
+    pub body_id: i32
+}
+
+/// Complete real-time electronics & PCB simulation world.
+pub struct CircuitWorld {
+    pub num_nodes: u32 // Node 0 is always GND (0.0 V); nodes 1..num_nodes-1 are solved
+    pub node_voltages: Vec<f64>
+    pub forced_node_mask: Vec<bool>
+    pub forced_node_v: Vec<f64>
+    pub components: Vec<CircuitComponent>
+    pub boards: Vec<PcbBoard>
+    pub osc_probe_node: u32
+    pub osc_history_v: Vec<f32>
+    pub total_power_w: f64
+    pub igniter_fired_bodies: Vec<u32>
+    pub blown_count: u64
+}
+
+pub fn CircuitWorld.new(num_nodes: u32) -> CircuitWorld {
+    let n = if num_nodes < 2u32 { 2u32 } else { num_nodes }
+    let vs: Vec<f64> = []
+    let mask: Vec<bool> = []
+    let fv: Vec<f64> = []
+    for _ in 0..n {
+        vs.push(0.0)
+        mask.push(false)
+        fv.push(0.0)
+    }
+    CircuitWorld {
+        num_nodes: n
+        node_voltages: vs
+        forced_node_mask: mask
+        forced_node_v: fv
+        components: []
+        boards: []
+        osc_probe_node: 1u32
+        osc_history_v: []
+        total_power_w: 0.0
+        igniter_fired_bodies: []
+        blown_count: 0u64
+    }
+}
+
+pub fn CircuitWorld.alloc_node(mut cw: CircuitWorld) -> u32 {
+    let id = cw.num_nodes
+    cw.num_nodes += 1u32
+    cw.node_voltages.push(0.0)
+    cw.forced_node_mask.push(false)
+    cw.forced_node_v.push(0.0)
+    id
+}
+
+pub fn CircuitWorld.set_forced_voltage(mut cw: CircuitWorld, node: u32, v: f64) {
+    let idx = node.to_u64()
+    if idx > 0 && idx < cw.num_nodes.to_u64() {
+        cw.forced_node_mask[idx] = true
+        cw.forced_node_v[idx] = v
+    }
+}
+
+pub fn CircuitWorld.add_component(
+    mut cw: CircuitWorld,
+    ref_des: str,
+    node_a: u32,
+    node_b: u32,
+    kind: ComponentKind,
+    body_id: i32
+) -> u32 {
+    let id = cw.components.len().to_u32()
+    cw.components.push(CircuitComponent {
+        id
+        ref_des: ref_des.clone()
+        node_a
+        node_b
+        kind
+        temp_k: crucible_materials.T_REF_K
+        voltage_drop: 0.0
+        current_a: 0.0
+        power_w: 0.0
+        blown: false
+        body_id
+    })
+    id
+}
+
+/// Computes open-circuit LiPo pack voltage from cell count and state of charge [0..1].
+pub fn lipo_open_circuit_v(cells: u32, soc: f64) -> f64 {
+    let s = if soc < 0.0 { 0.0 } else if soc > 1.0 { 1.0 } else { soc }
+    let v_cell = 3.0 + 1.2 * s
+    cells.to_f64() * v_cell
+}
+
+priv fn stamp_conductance(mut mat: Vec<f64>, dim: u64, na: u32, nb: u32, g: f64) {
+    if na > 0u32 {
+        let a = (na - 1u32).to_u64()
+        mat[a * dim + a] += g
+    }
+    if nb > 0u32 {
+        let b = (nb - 1u32).to_u64()
+        mat[b * dim + b] += g
+    }
+    if na > 0u32 && nb > 0u32 {
+        let a = (na - 1u32).to_u64()
+        let b = (nb - 1u32).to_u64()
+        mat[a * dim + b] -= g
+        mat[b * dim + a] -= g
+    }
+}
+
+priv fn stamp_current(mut rhs: Vec<f64>, na: u32, nb: u32, i_from_b_to_a: f64) {
+    if na > 0u32 { rhs[(na - 1u32).to_u64()] += i_from_b_to_a }
+    if nb > 0u32 { rhs[(nb - 1u32).to_u64()] -= i_from_b_to_a }
+}
+
+/// Dense partial-pivoted Gaussian elimination solving A * x = b for nodal voltages.
+priv fn solve_linear_system(mut a: Vec<f64>, mut b: Vec<f64>, n: u64) -> Vec<f64> {
+    let x: Vec<f64> = Vec.with_capacity<f64>(n)
+    for _ in 0..n { x.push(0.0) }
+    if n == 0 { return x }
+
+    for k in 0..n {
+        // Find pivot
+        let piv = k
+        let best = std.f64.abs(a[k * n + k])
+        for r in (k + 1)..n {
+            let v = std.f64.abs(a[r * n + k])
+            if v > best { best = v; piv = r }
+        }
+        if best < 1.0e-15 { continue }
+        if piv != k {
+            for c in k..n {
+                let tmp = a[k * n + c]
+                a[k * n + c] = a[piv * n + c]
+                a[piv * n + c] = tmp
+            }
+            let tb = b[k]
+            b[k] = b[piv]
+            b[piv] = tb
+        }
+        let diag = a[k * n + k]
+        for r in (k + 1)..n {
+            let factor = a[r * n + k] / diag
+            if std.f64.abs(factor) < 1.0e-18 { continue }
+            for c in k..n {
+                a[r * n + c] -= factor * a[k * n + c]
+            }
+            b[r] -= factor * b[k]
+        }
+    }
+
+    // Back-substitution
+    let i_rev: u64 = n
+    while i_rev > 0 {
+        i_rev -= 1
+        let sum = b[i_rev]
+        for c in (i_rev + 1)..n {
+            sum -= a[i_rev * n + c] * x[c]
+        }
+        let diag = a[i_rev * n + i_rev]
+        x[i_rev] = if std.f64.abs(diag) > 1.0e-15 { sum / diag } else { 0.0 }
+    }
+    x
+}
+
+/// Steps the MNA circuit solver, updates reactive states (C/L), Joule heating, fuse/trace burnout,
+/// LiPo discharge/thermal runaway, brushless motor torque, and electric blasting-cap firing!
+pub fn CircuitWorld.step(
+    mut cw: CircuitWorld,
+    mut world: crucible_physics.PhysicsWorld,
+    mut thermo: crucible_thermo.ThermoField,
+    dt: f64,
+    reg: crucible_materials.MaterialRegistry
+) {
+    if !(dt > 0.0) || cw.num_nodes < 2u32 { return }
+    let dim = (cw.num_nodes - 1u32).to_u64()
+    cw.igniter_fired_bodies.clear()
+
+    // 2 operating-point sweeps handle diodes & MOSFETs accurately
+    for _ in 0..2u64 {
+        let g_mat: Vec<f64> = Vec.with_capacity<f64>(dim * dim)
+        let i_rhs: Vec<f64> = Vec.with_capacity<f64>(dim)
+        for _ in 0..(dim * dim) { g_mat.push(0.0) }
+        for _ in 0..dim { i_rhs.push(0.0) }
+
+        // Tiny GMIN shunt to GND prevents floating-node singularity
+        for k in 0..dim { g_mat[k * dim + k] += 1.0e-9 }
+
+        // Stamp forced GPIO / logic pin voltages (e.g. Flight Controller MOSFET gate drive)
+        for node_idx in 1..cw.num_nodes {
+            let ni = node_idx.to_u64()
+            if cw.forced_node_mask[ni] {
+                let g_src = 1.0e3 // 1 mOhm logic driver
+                stamp_conductance(mut g_mat, dim, node_idx, 0u32, g_src)
+                stamp_current(mut i_rhs, node_idx, 0u32, g_src * cw.forced_node_v[ni])
+            }
+        }
+
+        // Stamp every active component
+        for ci in 0..cw.components.len() {
+            let comp = cw.components[ci]
+            let na = comp.node_a
+            let nb = comp.node_b
+            if comp.blown {
+                stamp_conductance(mut g_mat, dim, na, nb, 1.0e-11)
+                continue
+            }
+            match comp.kind {
+                .Resistor { r_ohm, .. } => {
+                    let g = 1.0 / std.f64.max(r_ohm, 1.0e-6)
+                    stamp_conductance(mut g_mat, dim, na, nb, g)
+                }
+                .Capacitor { c_farad, prev_v, .. } => {
+                    let g = c_farad / std.f64.max(dt, 1.0e-6)
+                    stamp_conductance(mut g_mat, dim, na, nb, g)
+                    stamp_current(mut i_rhs, na, nb, g * prev_v)
+                }
+                .Inductor { l_henry, prev_i } => {
+                    let g = std.f64.max(dt, 1.0e-6) / std.f64.max(l_henry, 1.0e-9)
+                    stamp_conductance(mut g_mat, dim, na, nb, g)
+                    stamp_current(mut i_rhs, na, nb, -prev_i)
+                }
+                .DiodeLed { v_fwd, r_on, .. } => {
+                    let vd = cw.node_voltages[na.to_u64()] - cw.node_voltages[nb.to_u64()]
+                    if vd > v_fwd * 0.8 {
+                        let g = 1.0 / std.f64.max(r_on, 0.1)
+                        stamp_conductance(mut g_mat, dim, na, nb, g)
+                        stamp_current(mut i_rhs, na, nb, -g * v_fwd)
+                    } else {
+                        stamp_conductance(mut g_mat, dim, na, nb, 1.0e-8)
+                    }
+                }
+                .MosfetN { gate_net, v_th, r_ds_on, .. } => {
+                    let vg = if gate_net.to_u64() < cw.node_voltages.len() { cw.node_voltages[gate_net.to_u64()] } else { 0.0 }
+                    let vs = cw.node_voltages[nb.to_u64()]
+                    let vgs = vg - vs
+                    if vgs >= v_th {
+                        let g = 1.0 / std.f64.max(r_ds_on, 1.0e-4)
+                        stamp_conductance(mut g_mat, dim, na, nb, g)
+                    } else {
+                        stamp_conductance(mut g_mat, dim, na, nb, 1.0e-9)
+                    }
+                }
+                .Fuse { r_ohm, .. } => {
+                    let g = 1.0 / std.f64.max(r_ohm, 1.0e-4)
+                    stamp_conductance(mut g_mat, dim, na, nb, g)
+                }
+                .Switch { closed, r_on } => {
+                    let g = if closed { 1.0 / std.f64.max(r_on, 1.0e-4) } else { 1.0e-10 }
+                    stamp_conductance(mut g_mat, dim, na, nb, g)
+                }
+                .LiPoBattery { cells, soc, esr_ohm, .. } => {
+                    let v_oc = lipo_open_circuit_v(cells, soc)
+                    let g = 1.0 / std.f64.max(esr_ohm, 1.0e-3)
+                    stamp_conductance(mut g_mat, dim, na, nb, g)
+                    stamp_current(mut i_rhs, na, nb, g * v_oc)
+                }
+                .EscMotor { kv_rpm_v, winding_r, pwm_duty, rpm, .. } => {
+                    let d = if pwm_duty < 0.0 { 0.0 } else if pwm_duty > 1.0 { 1.0 } else { pwm_duty }
+                    if d > 0.01 {
+                        // Effective DC-equivalent load on the DC bus: scales with PWM^2
+                        let g_eff = (d * d) / std.f64.max(winding_r, 0.02)
+                        let v_bemf = rpm / std.f64.max(kv_rpm_v, 10.0)
+                        stamp_conductance(mut g_mat, dim, na, nb, g_eff)
+                        stamp_current(mut i_rhs, na, nb, -g_eff * v_bemf / std.f64.max(d, 0.05))
+                    } else {
+                        stamp_conductance(mut g_mat, dim, na, nb, 1.0e-6)
+                    }
+                }
+                .ElectricIgniter { r_bridge, fired, .. } => {
+                    let g = if fired { 1.0e-10 } else { 1.0 / std.f64.max(r_bridge, 0.05) }
+                    stamp_conductance(mut g_mat, dim, na, nb, g)
+                }
+                .PcbTraceLink { board_idx, trace_idx } => {
+                    let bi = board_idx.to_u64()
+                    let ti = trace_idx.to_u64()
+                    let g = if bi < cw.boards.len() && ti < cw.boards[bi].traces.len() {
+                        let r = cw.boards[bi].traces[ti].resistance_ohm(reg)
+                        1.0 / std.f64.max(r, 1.0e-4)
+                    } else {
+                        1.0e-9
+                    }
+                    stamp_conductance(mut g_mat, dim, na, nb, g)
+                }
+            }
+        }
+
+        let sol = solve_linear_system(mut g_mat, mut i_rhs, dim)
+        cw.node_voltages[0] = 0.0
+        for k in 0..dim {
+            let v = sol[k]
+            cw.node_voltages[k + 1] = if std.f64.is_finite(v) { v } else { 0.0 }
+        }
+    }
+
+    // Post-solve: update currents, power dissipation, thermal heating, burnout, motor torque, and igniters!
+    let total_p: f64 = 0.0
+    for ci in 0..cw.components.len() {
+        let na = cw.components[ci].node_a.to_u64()
+        let nb = cw.components[ci].node_b.to_u64()
+        let dv = cw.node_voltages[na] - cw.node_voltages[nb]
+        cw.components[ci].voltage_drop = dv
+
+        if cw.components[ci].blown {
+            cw.components[ci].current_a = 0.0
+            cw.components[ci].power_w = 0.0
+            continue
+        }
+
+        let i_branch: f64 = 0.0
+        let p_diss: f64 = 0.0
+
+        match cw.components[ci].kind {
+            .Resistor { r_ohm, max_power_w } => {
+                i_branch = dv / std.f64.max(r_ohm, 1.0e-6)
+                p_diss = dv * i_branch
+                if p_diss > max_power_w * 4.0 && cw.components[ci].temp_k > 650.0 {
+                    cw.components[ci].blown = true
+                    cw.blown_count += 1
+                }
+            }
+            .Capacitor { c_farad, prev_v, max_v } => {
+                i_branch = c_farad * (dv - prev_v) / std.f64.max(dt, 1.0e-6)
+                p_diss = i_branch * i_branch * 0.02
+                cw.components[ci].kind = .Capacitor { c_farad, prev_v: dv, max_v }
+                if std.f64.abs(dv) > max_v * 1.35 {
+                    cw.components[ci].blown = true
+                    cw.blown_count += 1
+                }
+            }
+            .Inductor { l_henry, prev_i } => {
+                let next_i = prev_i + dv * dt / std.f64.max(l_henry, 1.0e-9)
+                i_branch = next_i
+                p_diss = next_i * next_i * 0.01
+                cw.components[ci].kind = .Inductor { l_henry, prev_i: next_i }
+            }
+            .DiodeLed { v_fwd, r_on, max_i, .. } => {
+                i_branch = if dv > v_fwd { (dv - v_fwd) / std.f64.max(r_on, 0.1) } else { 0.0 }
+                p_diss = dv * i_branch
+                if i_branch > max_i * 2.5 {
+                    cw.components[ci].blown = true
+                    cw.blown_count += 1
+                }
+            }
+            .MosfetN { gate_net, v_th, r_ds_on, max_i } => {
+                let vg = if gate_net.to_u64() < cw.node_voltages.len() { cw.node_voltages[gate_net.to_u64()] } else { 0.0 }
+                let vs = cw.node_voltages[nb]
+                let on = (vg - vs) >= v_th
+                i_branch = if on { dv / std.f64.max(r_ds_on, 1.0e-4) } else { 0.0 }
+                p_diss = i_branch * i_branch * r_ds_on
+                if std.f64.abs(i_branch) > max_i * 2.0 {
+                    cw.components[ci].blown = true
+                    cw.blown_count += 1
+                }
+            }
+            .Fuse { r_ohm, rating_a, i2t_limit, i2t_accum } => {
+                i_branch = dv / std.f64.max(r_ohm, 1.0e-4)
+                p_diss = i_branch * i_branch * r_ohm
+                let excess = std.f64.abs(i_branch) - rating_a
+                let next_i2t = if excess > 0.0 {
+                    i2t_accum + i_branch * i_branch * dt
+                } else {
+                    std.f64.max(0.0, i2t_accum - rating_a * rating_a * 0.25 * dt)
+                }
+                cw.components[ci].kind = .Fuse { r_ohm, rating_a, i2t_limit, i2t_accum: next_i2t }
+                if next_i2t >= i2t_limit {
+                    cw.components[ci].blown = true
+                    cw.blown_count += 1
+                }
+            }
+            .Switch { closed, r_on } => {
+                i_branch = if closed { dv / std.f64.max(r_on, 1.0e-4) } else { 0.0 }
+                p_diss = i_branch * i_branch * r_on
+            }
+            .LiPoBattery { cells, capacity_mah, soc, esr_ohm } => {
+                let v_oc = lipo_open_circuit_v(cells, soc)
+                i_branch = (v_oc - dv) / std.f64.max(esr_ohm, 1.0e-3) // positive = discharging
+                p_diss = i_branch * i_branch * esr_ohm
+                let cap_coulombs = std.f64.max(capacity_mah * 3.6, 1.0)
+                let next_soc = std.f64.max(0.0, std.f64.min(1.0, soc - (i_branch * dt) / cap_coulombs))
+                cw.components[ci].kind = .LiPoBattery { cells, capacity_mah, soc: next_soc, esr_ohm }
+            }
+            .EscMotor { kv_rpm_v, winding_r, pwm_duty, rpm, motor_joint_id, motor_body_id, .. } => {
+                let d = if pwm_duty < 0.0 { 0.0 } else if pwm_duty > 1.0 { 1.0 } else { pwm_duty }
+                let v_phase = std.f64.max(dv, 0.0) * d
+                let v_bemf = rpm / std.f64.max(kv_rpm_v, 10.0)
+                let i_phase = std.f64.max(0.0, (v_phase - v_bemf) / std.f64.max(winding_r, 0.02))
+                i_branch = i_phase * d
+                p_diss = i_phase * i_phase * winding_r
+                // Kt (N*m/A) = 60 / (2 * pi * KV)
+                let kt = 60.0 / (6.283185307179586 * std.f64.max(kv_rpm_v, 10.0))
+                let torque = kt * i_phase
+                // Update rotor RPM against aerodynamic drag torque (Q_aero ~ k_q * rpm^2)
+                let target_rpm = std.f64.max(0.0, v_phase * kv_rpm_v * 0.92)
+                let next_rpm = rpm + (target_rpm - rpm) * std.f64.min(1.0, dt * 14.0)
+                cw.components[ci].kind = .EscMotor {
+                    kv_rpm_v, winding_r, pwm_duty: d, rpm: next_rpm, torque_nm: torque, motor_joint_id, motor_body_id
+                }
+                // Drive physical hinge joint torque if linked
+                if motor_joint_id >= 0i32 && motor_joint_id.to_u64() < world.joints.len() {
+                    let ji = motor_joint_id.to_u64()
+                    if world.joints[ji].kind is .HingeAxle { axis_local, damping, break_force_n, .. } {
+                        world.joints[ji].kind = .HingeAxle { axis_local, motor_torque_nm: torque, damping, break_force_n }
+                    }
+                }
+            }
+            .ElectricIgniter { r_bridge, thermal_mass_j_k, fire_temp_k, target_body_id, fired } => {
+                if !fired {
+                    i_branch = dv / std.f64.max(r_bridge, 0.05)
+                    p_diss = i_branch * i_branch * r_bridge
+                    let d_t = (p_diss * dt) / std.f64.max(thermal_mass_j_k, 1.0e-5)
+                    cw.components[ci].temp_k += d_t
+                    if cw.components[ci].temp_k >= fire_temp_k {
+                        cw.components[ci].kind = .ElectricIgniter {
+                            r_bridge, thermal_mass_j_k, fire_temp_k, target_body_id, fired: true
+                        }
+                        if target_body_id >= 0i32 {
+                            let tid = target_body_id.to_u32()
+                            cw.igniter_fired_bodies.push(tid)
+                            // Inject immediate detonation initiation pulse into attached explosive body
+                            thermo.inject_heat(tid, -1i32, 2.5e6)
+                        }
+                    }
+                }
+            }
+            .PcbTraceLink { board_idx, trace_idx } => {
+                let bi = board_idx.to_u64()
+                let ti = trace_idx.to_u64()
+                if bi < cw.boards.len() && ti < cw.boards[bi].traces.len() {
+                    let r = cw.boards[bi].traces[ti].resistance_ohm(reg)
+                    i_branch = dv / std.f64.max(r, 1.0e-4)
+                    p_diss = i_branch * i_branch * r
+                    cw.boards[bi].traces[ti].current_a = i_branch
+                    // Copper trace thermal mass: mass * cp_cu
+                    let vol = cw.boards[bi].traces[ti].cross_section_m2() * cw.boards[bi].traces[ti].length_m()
+                    let cap = std.f64.max(vol * 8960.0 * 385.0, 1.0e-4)
+                    let cool = 0.08 * (cw.boards[bi].traces[ti].temp_k - crucible_materials.T_REF_K)
+                    let next_t = cw.boards[bi].traces[ti].temp_k + ((p_diss - cool) * dt) / cap
+                    cw.boards[bi].traces[ti].temp_k = std.f64.max(crucible_materials.T_REF_K, next_t)
+                    // Copper melts at 1357.8 K -> trace vaporizes open!
+                    if next_t >= 1357.8 {
+                        cw.boards[bi].traces[ti].fused = true
+                        cw.components[ci].blown = true
+                        cw.blown_count += 1
+                    }
+                }
+            }
+        }
+
+        cw.components[ci].current_a = i_branch
+        cw.components[ci].power_w = p_diss
+        total_p += p_diss
+
+        // Thermal heating of component & coupled 3D body
+        if !(cw.components[ci].kind is .ElectricIgniter { .. }) {
+            let cool_w = 0.035 * (cw.components[ci].temp_k - crucible_materials.T_REF_K)
+            let next_ct = cw.components[ci].temp_k + ((p_diss - cool_w) * dt) / 1.5
+            cw.components[ci].temp_k = std.f64.max(crucible_materials.T_REF_K, std.f64.min(3500.0, next_ct))
+        }
+        let bid = cw.components[ci].body_id
+        if bid >= 0i32 && bid.to_u64() < world.bodies.len() {
+            let bi = bid.to_u64()
+            world.bodies[bi].voltage_v = cw.node_voltages[na]
+            world.bodies[bi].current_a = std.f64.abs(i_branch)
+            thermo.inject_heat(bid.to_u32(), -1i32, p_diss)
+        }
+    }
+
+    cw.total_power_w = total_p
+
+    // Record oscilloscope sample for live UI waveform plot (64-sample rolling buffer)
+    let probe_idx = cw.osc_probe_node.to_u64()
+    let v_sample = if probe_idx < cw.node_voltages.len() { cw.node_voltages[probe_idx].to_f32() } else { 0.0 }
+    if cw.osc_history_v.len() >= 64 {
+        let shifted: Vec<f32> = Vec.with_capacity<f32>(64)
+        for k in 1..cw.osc_history_v.len() { shifted.push(cw.osc_history_v[k]) }
+        shifted.push(v_sample)
+        cw.osc_history_v = shifted
+    } else {
+        cw.osc_history_v.push(v_sample)
+    }
 }

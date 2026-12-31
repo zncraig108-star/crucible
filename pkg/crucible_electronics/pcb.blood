@@ -1,0 +1,188 @@
+/// Multi-layer 2D PCB layout model with real copper trace resistance, IPC ampacity/fusing,
+/// vias, footprints, and live 3D physical extrusion onto rigid-body assemblies.
+namespace crucible_electronics
+
+@derive(Copy, Eq, Show)
+pub enum CopperLayer {
+    Top
+    Bottom
+    InnerGnd
+    InnerPwr
+}
+
+/// Physical copper trace segment on a PCB layer.
+pub struct PcbTrace {
+    pub id: u32
+    pub net_a: u32
+    pub net_b: u32
+    pub layer: CopperLayer
+    pub x0_mm: f64
+    pub y0_mm: f64
+    pub x1_mm: f64
+    pub y1_mm: f64
+    pub width_mm: f64
+    pub copper_oz: f64 // 1.0 oz = 35 um, 2.0 oz = 70 um
+    pub temp_k: f64
+    pub current_a: f64
+    pub fused: bool
+}
+
+/// Plated through-hole via linking copper layers.
+@derive(Copy)
+pub struct PcbVia {
+    pub x_mm: f64
+    pub y_mm: f64
+    pub drill_mm: f64
+    pub from_layer: CopperLayer
+    pub to_layer: CopperLayer
+    pub net_id: u32
+}
+
+/// Physical 2D/3D component footprint placed on a PCB.
+pub struct PcbFootprint {
+    pub ref_des: str
+    pub package_name: str
+    pub x_mm: f64
+    pub y_mm: f64
+    pub w_mm: f64
+    pub h_mm: f64
+    pub height_mm: f64
+    pub layer: CopperLayer
+    pub comp_idx: i32
+}
+
+/// Complete 2D multi-layer PCB that extrudes into a physical 3D rigid body.
+pub struct PcbBoard {
+    pub name: str
+    pub width_mm: f64
+    pub height_mm: f64
+    pub thickness_mm: f64
+    pub substrate_material_id: u32
+    pub traces: Vec<PcbTrace>
+    pub vias: Vec<PcbVia>
+    pub footprints: Vec<PcbFootprint>
+    pub mounted_body_id: i32
+}
+
+pub fn PcbBoard.new(name: str, width_mm: f64, height_mm: f64, thickness_mm: f64) -> PcbBoard {
+    PcbBoard {
+        name: name.clone()
+        width_mm: std.f64.max(width_mm, 5.0)
+        height_mm: std.f64.max(height_mm, 5.0)
+        thickness_mm: std.f64.max(thickness_mm, 0.4)
+        substrate_material_id: crucible_materials.MAT_FR4_PCB
+        traces: []
+        vias: []
+        footprints: []
+        mounted_body_id: -1i32
+    }
+}
+
+/// Computes exact length (m) of a PCB copper trace.
+pub fn PcbTrace.length_m(t: PcbTrace) -> f64 {
+    let dx = (t.x1_mm - t.x0_mm) * 0.001
+    let dy = (t.y1_mm - t.y0_mm) * 0.001
+    std.f64.max(std.f64.sqrt(dx * dx + dy * dy), 1.0e-4)
+}
+
+/// Computes cross-sectional area (m^2) from trace width (mm) and copper weight (oz/ft^2).
+pub fn PcbTrace.cross_section_m2(t: PcbTrace) -> f64 {
+    let w_m = std.f64.max(t.width_mm, 0.05) * 0.001
+    let thickness_m = std.f64.max(t.copper_oz, 0.5) * 35.0e-6
+    w_m * thickness_m
+}
+
+/// Exact temperature-dependent copper trace resistance in Ohms.
+pub fn PcbTrace.resistance_ohm(t: PcbTrace, reg: crucible_materials.MaterialRegistry) -> f64 {
+    if t.fused { return 1.0e12 }
+    let rho = match reg.get_props(crucible_materials.MAT_COPPER) {
+        .Some(cu) => crucible_materials.resistivity_at(cu, t.temp_k)
+        .None => 1.68e-8
+    }
+    std.f64.max(rho * t.length_m() / t.cross_section_m2(), 1.0e-4)
+}
+
+/// Approximate IPC-2221 ampacity (A) for a 30 K steady-state temperature rise on external copper.
+pub fn PcbTrace.ampacity_a(t: PcbTrace) -> f64 {
+    let area_mil2 = t.cross_section_m2() / 6.4516e-10
+    // IPC-2221 external layer: I = 0.048 * dT^0.44 * A^0.725 (dT=30 -> 30^0.44 ~= 4.467)
+    let k = match t.layer {
+        .Top => 0.048 * 4.467
+        .Bottom => 0.048 * 4.467
+        _ => 0.024 * 4.467
+    }
+    k * std.f64.pow(std.f64.max(area_mil2, 1.0), 0.725)
+}
+
+/// Adds a routed copper trace segment to the PCB.
+pub fn PcbBoard.add_trace(
+    mut b: PcbBoard,
+    net_a: u32,
+    net_b: u32,
+    layer: CopperLayer,
+    x0_mm: f64,
+    y0_mm: f64,
+    x1_mm: f64,
+    y1_mm: f64,
+    width_mm: f64,
+    copper_oz: f64
+) -> u32 {
+    let id = b.traces.len().to_u32()
+    b.traces.push(PcbTrace {
+        id, net_a, net_b, layer, x0_mm, y0_mm, x1_mm, y1_mm, width_mm, copper_oz
+        temp_k: crucible_materials.T_REF_K
+        current_a: 0.0
+        fused: false
+    })
+    id
+}
+
+/// Adds a plated via between layers.
+pub fn PcbBoard.add_via(mut b: PcbBoard, x_mm: f64, y_mm: f64, drill_mm: f64, from_layer: CopperLayer, to_layer: CopperLayer, net_id: u32) {
+    b.vias.push(PcbVia { x_mm, y_mm, drill_mm, from_layer, to_layer, net_id })
+}
+
+/// Places a component footprint onto the board.
+pub fn PcbBoard.add_footprint(
+    mut b: PcbBoard,
+    ref_des: str,
+    package_name: str,
+    x_mm: f64,
+    y_mm: f64,
+    w_mm: f64,
+    h_mm: f64,
+    height_mm: f64,
+    layer: CopperLayer,
+    comp_idx: i32
+) {
+    b.footprints.push(PcbFootprint {
+        ref_des: ref_des.clone()
+        package_name: package_name.clone()
+        x_mm, y_mm, w_mm, h_mm, height_mm, layer, comp_idx
+    })
+}
+
+/// Extrudes a 2D multi-layer PCB into a physical 3D rigid body in `PhysicsWorld` and optionally
+/// mounts (welds) it onto `parent_body_id` (such as a drone airframe or test chassis).
+pub fn extrude_pcb_to_3d(
+    mut board: PcbBoard,
+    mut world: crucible_physics.PhysicsWorld,
+    pos: math.DVec3,
+    rot: math.DQuat,
+    parent_body_id: i32,
+    is_static: bool,
+    reg: crucible_materials.MaterialRegistry
+) -> u32 {
+    let half = math.DVec3.new(
+        board.width_mm * 0.0005,
+        board.thickness_mm * 0.0005,
+        board.height_mm * 0.0005,
+    )
+    let bid = world.spawn_body(board.name.clone(), board.substrate_material_id, .Box { half }, pos, rot, is_static, reg)
+    board.mounted_body_id = bid.to_i32()
+    if parent_body_id >= 0i32 && !is_static {
+        let area = (board.width_mm * 0.001) * (board.height_mm * 0.001) * 0.25
+        let _ = world.add_weld_joint(parent_body_id.to_u32(), bid, pos, crucible_materials.MAT_NYLON_6, area)
+    }
+    bid
+}

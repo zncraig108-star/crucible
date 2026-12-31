@@ -1,0 +1,233 @@
+/// Configurable Flight Controller (Cascaded Angle/Rate/Altitude PID) PLUS Sandboxed `pkg/lua`
+/// Custom MCU Firmware running deterministically with strict step budgets (`caps: []`).
+namespace crucible_electronics
+
+/// Live RC transmitter pilot controls (keyboard/gamepad/scripted).
+@derive(Copy)
+pub struct RcInput {
+    pub throttle: f64 = 0.0       // [0.0, 1.0]
+    pub roll: f64 = 0.0           // [-1.0, 1.0]
+    pub pitch: f64 = 0.0          // [-1.0, 1.0]
+    pub yaw: f64 = 0.0            // [-1.0, 1.0]
+    pub armed: bool = false
+    pub detonate_trigger: bool = false
+    pub altitude_hold: bool = true
+    pub target_altitude_m: f64 = 3.0
+}
+
+/// Live-tunable Flight Controller PID gains (zero-restart).
+@derive(Copy)
+pub struct PidGains {
+    pub roll_kp: f64 = 0.35
+    pub roll_kd: f64 = 0.12
+    pub pitch_kp: f64 = 0.35
+    pub pitch_kd: f64 = 0.12
+    pub yaw_kp: f64 = 0.25
+    pub alt_kp: f64 = 0.45
+    pub alt_ki: f64 = 0.08
+    pub alt_kd: f64 = 0.32
+    pub hover_throttle: f64 = 0.56
+}
+
+/// Real-time sensor sample read from the physical rigid body (IMU + Barometer).
+@derive(Copy)
+pub struct ImuSample {
+    pub altitude_m: f64
+    pub vz_m_s: f64
+    pub roll_rad: f64
+    pub pitch_rad: f64
+    pub yaw_rad: f64
+    pub roll_rate: f64
+    pub pitch_rate: f64
+    pub yaw_rate: f64
+}
+
+/// Flight controller actuator output driving the 4 ESCs and gated firing MOSFET channel.
+@derive(Copy)
+pub struct McuOutput {
+    pub pwm_fl: f64
+    pub pwm_fr: f64
+    pub pwm_rl: f64
+    pub pwm_rr: f64
+    pub detonator_gate_v: f64
+}
+
+/// Programmable Flight Controller / MCU attached to a drone chassis & PCB circuit.
+pub struct FlightController {
+    pub chassis_body_id: u32
+    pub esc_comp_ids: [u32; 4]   // FL, FR, RL, RR ESC component indices in CircuitWorld
+    pub detonator_gate_node: u32 // MNA node driving firing N-MOSFET gate (0 if unused)
+    pub gains: PidGains
+    pub alt_integral: f64
+    pub use_lua_firmware: bool
+    pub lua_source: str
+    pub last_lua_error: str
+    pub last_output: McuOutput
+}
+
+pub fn FlightController.new(chassis_body_id: u32, esc_comp_ids: [u32; 4], detonator_gate_node: u32) -> FlightController {
+    FlightController {
+        chassis_body_id
+        esc_comp_ids
+        detonator_gate_node
+        gains: PidGains {}
+        alt_integral: 0.0
+        use_lua_firmware: false
+        lua_source: default_lua_firmware()
+        last_lua_error: ""
+        last_output: McuOutput { pwm_fl: 0.0, pwm_fr: 0.0, pwm_rl: 0.0, pwm_rr: 0.0, detonator_gate_v: 0.0 }
+    }
+}
+
+/// Built-in example Lua MCU firmware users can customize live inside Aero Lab / Blast Range.
+pub fn default_lua_firmware() -> str {
+    "-- Crucible Programmable Flight Controller (Lua 5.1, sandboxed)\n-- Globals provided: alt, vz, roll, pitch, yaw, r_rate, p_rate, y_rate, rc_thr, rc_roll, rc_pitch, rc_yaw, target_alt, armed, detonate\n-- Return: m1, m2, m3, m4, det_gate_v\nif not armed then return 0, 0, 0, 0, 0 end\nlocal thr = 0.56 + (target_alt - alt) * 0.40 - vz * 0.30 + (rc_thr - 0.5) * 0.35\nlocal r_cmd = (rc_roll * 0.35 - roll) * 0.35 - r_rate * 0.12\nlocal p_cmd = (rc_pitch * 0.35 - pitch) * 0.35 - p_rate * 0.12\nlocal y_cmd = rc_yaw * 0.20 - y_rate * 0.08\nlocal det_v = 0.0\nif detonate then det_v = 5.0 end\nreturn thr + p_cmd + r_cmd - y_cmd, thr + p_cmd - r_cmd + y_cmd, thr - p_cmd + r_cmd + y_cmd, thr - p_cmd - r_cmd - y_cmd, det_v\n"
+}
+
+priv fn clamp01(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+/// Extracts physical 6-DOF IMU & barometer readings directly from the drone's rigid body.
+pub fn sample_imu(world: crucible_physics.PhysicsWorld, chassis_id: u32) -> ImuSample {
+    let idx = chassis_id.to_u64()
+    if idx >= world.bodies.len() {
+        return ImuSample { altitude_m: 0.0, vz_m_s: 0.0, roll_rad: 0.0, pitch_rad: 0.0, yaw_rad: 0.0, roll_rate: 0.0, pitch_rate: 0.0, yaw_rate: 0.0 }
+    }
+    let b = world.bodies[idx]
+    let q = b.rot
+    // Right-handed Y-up: roll about Z, pitch about X, yaw about Y
+    let sinp = 2.0 * (q.w * q.x - q.y * q.z)
+    let pitch = if sinp >= 1.0 { 1.5707963 } else if sinp <= -1.0 { -1.5707963 } else { std.f64.asin(sinp) }
+    let sinr = 2.0 * (q.w * q.z + q.x * q.y)
+    let cosr = 1.0 - 2.0 * (q.x * q.x + q.z * q.z)
+    let roll = std.f64.atan2(sinr, cosr)
+    let siny = 2.0 * (q.w * q.y + q.x * q.z)
+    let cosy = 1.0 - 2.0 * (q.y * q.y + q.x * q.x)
+    let yaw = std.f64.atan2(siny, cosy)
+    let local_w = q.conjugate().mul_vec3(b.ang_vel)
+    ImuSample {
+        altitude_m: b.pos.y
+        vz_m_s: b.vel.y
+        roll_rad: roll
+        pitch_rad: pitch
+        yaw_rad: yaw
+        roll_rate: local_w.z
+        pitch_rate: local_w.x
+        yaw_rate: local_w.y
+    }
+}
+
+priv fn run_lua_mcu(script: str, imu: ImuSample, rc: RcInput) -> Result<McuOutput, str> {
+    let vm = match (try lua.Vm.with_limits(lua.Limits { max_steps: 25_000u64 })) {
+        .Ok(v) => v
+        .Err(_) => return .Err("failed to initialize Lua MCU VM")
+    }
+    let _ = try vm.set_global("alt", .Num(imu.altitude_m))
+    let _ = try vm.set_global("vz", .Num(imu.vz_m_s))
+    let _ = try vm.set_global("roll", .Num(imu.roll_rad))
+    let _ = try vm.set_global("pitch", .Num(imu.pitch_rad))
+    let _ = try vm.set_global("yaw", .Num(imu.yaw_rad))
+    let _ = try vm.set_global("r_rate", .Num(imu.roll_rate))
+    let _ = try vm.set_global("p_rate", .Num(imu.pitch_rate))
+    let _ = try vm.set_global("y_rate", .Num(imu.yaw_rate))
+    let _ = try vm.set_global("rc_thr", .Num(rc.throttle))
+    let _ = try vm.set_global("rc_roll", .Num(rc.roll))
+    let _ = try vm.set_global("rc_pitch", .Num(rc.pitch))
+    let _ = try vm.set_global("rc_yaw", .Num(rc.yaw))
+    let _ = try vm.set_global("target_alt", .Num(rc.target_altitude_m))
+    let _ = try vm.set_global("armed", .Bool(rc.armed))
+    let _ = try vm.set_global("detonate", .Bool(rc.detonate_trigger))
+
+    let src_bytes: [u8] = script
+    let chunk = match (try lua.compile(src_bytes)) {
+        .Ok(c) => c
+        .Err(_) => return .Err("Lua firmware syntax error")
+    }
+    let results = match (try vm.run_all(chunk)) {
+        .Ok(r) => r
+        .Err(_) => return .Err("Lua firmware runtime or step-budget fault")
+    }
+    if results.len() < 5 {
+        return .Err("Lua firmware must return 5 numbers: m1, m2, m3, m4, det_gate_v")
+    }
+    let m1 = lua.Value.as_num(results[0]) ?? 0.0
+    let m2 = lua.Value.as_num(results[1]) ?? 0.0
+    let m3 = lua.Value.as_num(results[2]) ?? 0.0
+    let m4 = lua.Value.as_num(results[3]) ?? 0.0
+    let dv = lua.Value.as_num(results[4]) ?? 0.0
+    .Ok(McuOutput {
+        pwm_fl: clamp01(m1)
+        pwm_fr: clamp01(m2)
+        pwm_rl: clamp01(m3)
+        pwm_rr: clamp01(m4)
+        detonator_gate_v: if dv > 3.0 { 5.0 } else { 0.0 }
+    })
+}
+
+/// Steps the Flight Controller (either built-in cascaded PID or sandboxed Lua MCU firmware)
+/// and writes live PWM duties to the 4 ESC components + MOSFET firing gate voltage in `CircuitWorld`.
+pub fn FlightController.step(
+    mut fc: FlightController,
+    world: crucible_physics.PhysicsWorld,
+    mut circuits: CircuitWorld,
+    rc: RcInput,
+    dt: f64
+) -> McuOutput {
+    let imu = sample_imu(world, fc.chassis_body_id)
+    let out = if fc.use_lua_firmware {
+        match run_lua_mcu(fc.lua_source, imu, rc) {
+            .Ok(o) => { fc.last_lua_error = ""; o }
+            .Err(msg) => {
+                fc.last_lua_error = msg.clone()
+                McuOutput { pwm_fl: 0.0, pwm_fr: 0.0, pwm_rl: 0.0, pwm_rr: 0.0, detonator_gate_v: 0.0 }
+            }
+        }
+    } else if !rc.armed {
+        fc.alt_integral = 0.0
+        McuOutput { pwm_fl: 0.0, pwm_fr: 0.0, pwm_rl: 0.0, pwm_rr: 0.0, detonator_gate_v: 0.0 }
+    } else {
+        let base_thr = if rc.altitude_hold {
+            let err = rc.target_altitude_m - imu.altitude_m
+            fc.alt_integral = std.f64.max(-0.35, std.f64.min(0.35, fc.alt_integral + err * dt))
+            fc.gains.hover_throttle + fc.gains.alt_kp * err + fc.gains.alt_ki * fc.alt_integral - fc.gains.alt_kd * imu.vz_m_s
+        } else {
+            rc.throttle
+        }
+        let target_roll = rc.roll * 0.35
+        let target_pitch = rc.pitch * 0.35
+        let r_cmd = fc.gains.roll_kp * (target_roll - imu.roll_rad) - fc.gains.roll_kd * imu.roll_rate
+        let p_cmd = fc.gains.pitch_kp * (target_pitch - imu.pitch_rad) - fc.gains.pitch_kd * imu.pitch_rate
+        let y_cmd = fc.gains.yaw_kp * rc.yaw - 0.08 * imu.yaw_rate
+
+        McuOutput {
+            pwm_fl: clamp01(base_thr + p_cmd + r_cmd - y_cmd)
+            pwm_fr: clamp01(base_thr + p_cmd - r_cmd + y_cmd)
+            pwm_rl: clamp01(base_thr - p_cmd + r_cmd + y_cmd)
+            pwm_rr: clamp01(base_thr - p_cmd - r_cmd - y_cmd)
+            detonator_gate_v: if rc.armed && rc.detonate_trigger { 5.0 } else { 0.0 }
+        }
+    }
+
+    fc.last_output = out
+
+    // Drive ESC PWM channels inside MNA CircuitWorld
+    let duties: [f64; 4] = [out.pwm_fl, out.pwm_fr, out.pwm_rl, out.pwm_rr]
+    for k in 0..4u64 {
+        let cid = fc.esc_comp_ids[k].to_u64()
+        if cid < circuits.components.len() {
+            if circuits.components[cid].kind is .EscMotor { kv_rpm_v, winding_r, rpm, torque_nm, motor_joint_id, motor_body_id, .. } {
+                circuits.components[cid].kind = .EscMotor {
+                    kv_rpm_v, winding_r, pwm_duty: duties[k], rpm, torque_nm, motor_joint_id, motor_body_id
+                }
+            }
+        }
+    }
+
+    // Drive firing MOSFET gate node (safe 0 V until armed & triggered!)
+    if fc.detonator_gate_node > 0u32 {
+        circuits.set_forced_voltage(fc.detonator_gate_node, out.detonator_gate_v)
+    }
+
+    out
+}
