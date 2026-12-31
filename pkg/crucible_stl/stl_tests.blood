@@ -1,0 +1,54 @@
+namespace crucible_stl
+
+test "binary STL round-trip and exact analytical box mass & inertia" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let sx: f64 = 2.0
+    let sy: f64 = 1.0
+    let sz: f64 = 0.5
+    let box_mesh = make_box_mesh("test_block", sx, sy, sz)
+    let bin = encode_binary_stl(box_mesh)
+    let res = ingest_stl(bin.view_of(), crucible_materials.MAT_ALUMINUM_6061, reg, IngestOptions { scale_to_m: 1.0, max_grid_dim: 4u32 })
+    let .Ok(part) = res else { assert false; return }
+
+    // Exact volume = 2.0 * 1.0 * 0.5 = 1.0 m^3, mass = 2700 kg
+    assert std.f64.abs(part.mass_props.volume_m3 - 1.0) < 1.0e-4
+    assert std.f64.abs(part.mass_props.mass_kg - 2700.0) < 0.5
+
+    // Exact analytical inertia of a solid box: Ixx = m/12 * (sy^2 + sz^2)
+    let m = 2700.0
+    let want_ixx = m * (sy * sy + sz * sz) / 12.0
+    let want_iyy = m * (sx * sx + sz * sz) / 12.0
+    let want_izz = m * (sx * sx + sy * sy) / 12.0
+    assert std.f64.abs(part.mass_props.inertia_diag.x - want_ixx) < 0.5
+    assert std.f64.abs(part.mass_props.inertia_diag.y - want_iyy) < 0.5
+    assert std.f64.abs(part.mass_props.inertia_diag.z - want_izz) < 0.5
+    assert std.f64.abs(part.mass_props.inertia_off.x) < 1.0e-3
+
+    // Internal multi-physics cell grid must populate connected cells
+    assert part.cell_grid.cells.len() >= 4
+    assert part.hull_points.len() >= 8
+}
+
+test "ASCII STL parsing and unit scaling (mm to m)" {
+    let ascii = "solid unit_tet\n  facet normal 0 0 -1\n    outer loop\n      vertex 0 0 0\n      vertex 1000 0 0\n      vertex 0 1000 0\n    endloop\n  endfacet\n  facet normal 0 -1 0\n    outer loop\n      vertex 0 0 0\n      vertex 0 0 1000\n      vertex 1000 0 0\n    endloop\n  endfacet\n  facet normal -1 0 0\n    outer loop\n      vertex 0 0 0\n      vertex 0 1000 0\n      vertex 0 0 1000\n    endloop\n  endfacet\n  facet normal 0.577 0.577 0.577\n    outer loop\n      vertex 1000 0 0\n      vertex 0 0 1000\n      vertex 0 1000 0\n    endloop\n  endfacet\nendsolid unit_tet\n"
+    let bytes: [u8] = ascii
+    let reg = crucible_materials.MaterialRegistry.default()
+    let res = ingest_stl(bytes, crucible_materials.MAT_STEEL_S355, reg, IngestOptions { scale_to_m: 0.001, max_grid_dim: 4u32 })
+    let .Ok(part) = res else { assert false; return }
+    assert part.mesh.triangles.len() == 4
+    // Volume of unit right tetrahedron = 1/6 m^3
+    assert std.f64.abs(part.mass_props.volume_m3 - (1.0 / 6.0)) < 1.0e-4
+}
+
+test "procedural quadcopter frame and I-beam STL ingestion" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let frame_bin = make_quad_frame_stl_bytes(0.32, 0.006)
+    let frame_res = ingest_stl(frame_bin.view_of(), crucible_materials.MAT_CARBON_FIBER, reg, IngestOptions { scale_to_m: 1.0, max_grid_dim: 6u32 })
+    assert frame_res is .Ok(_)
+
+    let beam_bin = make_ibeam_stl_bytes(4.0, 0.30, 0.16, 0.02, 0.014)
+    let beam_res = ingest_stl(beam_bin.view_of(), crucible_materials.MAT_STEEL_S355, reg, IngestOptions { scale_to_m: 1.0, max_grid_dim: 6u32 })
+    let .Ok(beam) = beam_res else { assert false; return }
+    assert beam.mass_props.mass_kg > 150.0
+    assert beam.cell_grid.cells.len() >= 1
+}

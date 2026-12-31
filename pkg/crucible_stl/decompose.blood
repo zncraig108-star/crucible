@@ -1,0 +1,209 @@
+/// Convex hull extreme-point extraction and internal 3D thermal/electrical/stress cell voxelization.
+namespace crucible_stl
+
+/// Möller–Trumbore ray-triangle intersection test (t > 0).
+priv fn ray_hits_triangle(orig: math.DVec3, dir: math.DVec3, t: StlTriangle) -> bool {
+    let e1 = t.v1.sub(t.v0)
+    let e2 = t.v2.sub(t.v0)
+    let h = dir.cross(e2)
+    let a = e1.dot(h)
+    if std.f64.abs(a) < 1.0e-12 { return false }
+    let f = 1.0 / a
+    let s = orig.sub(t.v0)
+    let u = f * s.dot(h)
+    if u < 0.0 || u > 1.0 { return false }
+    let q = s.cross(e1)
+    let v = f * dir.dot(q)
+    if v < 0.0 || u + v > 1.0 { return false }
+    let dist = f * e2.dot(q)
+    dist > 1.0e-9
+}
+
+/// Ray-parity inside test using a slightly irrational direction to avoid coplanar edge hits.
+pub fn point_inside_mesh(p: math.DVec3, tris: [StlTriangle]) -> bool {
+    let dir = math.DVec3.new(1.0, 0.137291, 0.071913).normalize_or_zero()
+    let hits: u64 = 0
+    for i in 0..tris.len() {
+        if ray_hits_triangle(p, dir, tris[i]) {
+            hits += 1
+        }
+    }
+    (hits % 2) == 1
+}
+
+/// Extracts compact convex extreme-point vertices (sampled along 26 cardinal/diagonal directions
+/// plus unique bounding extremes) suitable for fast GJK/SAT support queries.
+pub fn extract_convex_hull_points(tris: [StlTriangle]) -> Vec<math.DVec3> {
+    let out: Vec<math.DVec3> = []
+    if tris.len() == 0 { return out }
+
+    // 26 canonical unit directions around the sphere for tight discrete convex support hull
+    let dirs: Vec<math.DVec3> = []
+    for dx in -1i64..2i64 {
+        for dy in -1i64..2i64 {
+            for dz in -1i64..2i64 {
+                if dx != 0 || dy != 0 || dz != 0 {
+                    dirs.push(math.DVec3.new(dx.to_f64(), dy.to_f64(), dz.to_f64()).normalize_or_zero())
+                }
+            }
+        }
+    }
+
+    for di in 0..dirs.len() {
+        let d = dirs[di]
+        let best = tris[0].v0
+        let best_dot = best.dot(d)
+        for i in 0..tris.len() {
+            let t = tris[i]
+            let d0 = t.v0.dot(d)
+            if d0 > best_dot { best_dot = d0; best = t.v0 }
+            let d1 = t.v1.dot(d)
+            if d1 > best_dot { best_dot = d1; best = t.v1 }
+            let d2 = t.v2.dot(d)
+            if d2 > best_dot { best_dot = d2; best = t.v2 }
+        }
+        // Deduplicate within 1e-5 m
+        let dup = false
+        for k in 0..out.len() {
+            let diff = out[k].sub(best)
+            if diff.dot(diff) < 1.0e-10 {
+                dup = true
+                break
+            }
+        }
+        if !dup { out.push(best) }
+    }
+    out
+}
+
+/// Voxelizes the interior of `mesh` into a connected 3D multi-physics cell grid.
+/// Guarantees at least 1 cell for thin/open meshes so every imported STL participates in conduction.
+pub fn voxelize_internal_cells(mesh: StlMesh, max_dim: u32, initial_temp_k: f64) -> CellGrid {
+    let clamped_max = if max_dim < 1u32 { 1u32 } else if max_dim > 16u32 { 16u32 } else { max_dim }
+    let ext = mesh.aabb_max.sub(mesh.aabb_min)
+    let longest = std.f64.max(ext.x, std.f64.max(ext.y, ext.z))
+    let safe_longest = if longest < 1.0e-4 { 1.0e-4 } else { longest }
+    let step = safe_longest / clamped_max.to_f64()
+
+    let nx = clamp_u32((ext.x / step + 0.5).to_i64(), 1u32, clamped_max)
+    let ny = clamp_u32((ext.y / step + 0.5).to_i64(), 1u32, clamped_max)
+    let nz = clamp_u32((ext.z / step + 0.5).to_i64(), 1u32, clamped_max)
+
+    let csx = std.f64.max(ext.x / nx.to_f64(), 1.0e-4)
+    let csy = std.f64.max(ext.y / ny.to_f64(), 1.0e-4)
+    let csz = std.f64.max(ext.z / nz.to_f64(), 1.0e-4)
+    let cell_size = math.DVec3.new(csx, csy, csz)
+    let cell_vol = csx * csy * csz
+
+    let total_slots = (nx * ny * nz).to_u64()
+    // Map flat (ix, iy, iz) -> cell index or u32.MAX
+    let slot_to_cell: Vec<u32> = Vec.with_capacity<u32>(total_slots)
+    for _ in 0..total_slots { slot_to_cell.push(4294967295u32) }
+
+    let cells: Vec<InternalCell> = []
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let p = math.DVec3.new(
+                    mesh.aabb_min.x + (ix.to_f64() + 0.5) * csx,
+                    mesh.aabb_min.y + (iy.to_f64() + 0.5) * csy,
+                    mesh.aabb_min.z + (iz.to_f64() + 0.5) * csz,
+                )
+                if point_inside_mesh(p, mesh.triangles.view_of()) {
+                    let cid = cells.len().to_u32()
+                    let slot = ((iz * ny + iy) * nx + ix).to_u64()
+                    slot_to_cell[slot] = cid
+                    cells.push(InternalCell {
+                        ix, iy, iz
+                        local_pos: p
+                        volume_m3: cell_vol
+                        surface_area_m2: 0.0
+                        is_surface: false
+                        temp_k: initial_temp_k
+                        voltage_v: 0.0
+                        current_density: 0.0
+                        stress_ratio: 0.0
+                        melt_fraction: 0.0
+                        intact: true
+                        neighbors: []
+                    })
+                }
+            }
+        }
+    }
+
+    // Fallback for thin shell / open mesh: place one bulk cell at centroid
+    if cells.len() == 0 {
+        let center = mesh.aabb_min.add(mesh.aabb_max).scale(0.5)
+        let sx = std.f64.max(ext.x, 1.0e-3)
+        let sy = std.f64.max(ext.y, 1.0e-3)
+        let sz = std.f64.max(ext.z, 1.0e-3)
+        cells.push(InternalCell {
+            ix: 0u32, iy: 0u32, iz: 0u32
+            local_pos: center
+            volume_m3: sx * sy * sz
+            surface_area_m2: 2.0 * (sx * sy + sy * sz + sz * sx)
+            is_surface: true
+            temp_k: initial_temp_k
+            voltage_v: 0.0
+            current_density: 0.0
+            stress_ratio: 0.0
+            melt_fraction: 0.0
+            intact: true
+            neighbors: []
+        })
+        return CellGrid { nx: 1u32, ny: 1u32, nz: 1u32, cell_size: math.DVec3.new(sx, sy, sz), origin: mesh.aabb_min, cells }
+    }
+
+    // Link 6-connected cardinal neighbors and compute exposed exterior surface area per cell.
+    let area_x = csy * csz
+    let area_y = csx * csz
+    let area_z = csx * csy
+    for i in 0..cells.len() {
+        let ix = cells[i].ix
+        let iy = cells[i].iy
+        let iz = cells[i].iz
+        let exposed: f64 = 0.0
+        let nbrs: Vec<u32> = []
+
+        // -X / +X
+        if ix > 0u32 {
+            let n = slot_to_cell[((iz * ny + iy) * nx + (ix - 1u32)).to_u64()]
+            if n != 4294967295u32 { nbrs.push(n) } else { exposed += area_x }
+        } else { exposed += area_x }
+        if ix + 1u32 < nx {
+            let n = slot_to_cell[((iz * ny + iy) * nx + (ix + 1u32)).to_u64()]
+            if n != 4294967295u32 { nbrs.push(n) } else { exposed += area_x }
+        } else { exposed += area_x }
+
+        // -Y / +Y
+        if iy > 0u32 {
+            let n = slot_to_cell[((iz * ny + (iy - 1u32)) * nx + ix).to_u64()]
+            if n != 4294967295u32 { nbrs.push(n) } else { exposed += area_y }
+        } else { exposed += area_y }
+        if iy + 1u32 < ny {
+            let n = slot_to_cell[((iz * ny + (iy + 1u32)) * nx + ix).to_u64()]
+            if n != 4294967295u32 { nbrs.push(n) } else { exposed += area_y }
+        } else { exposed += area_y }
+
+        // -Z / +Z
+        if iz > 0u32 {
+            let n = slot_to_cell[(((iz - 1u32) * ny + iy) * nx + ix).to_u64()]
+            if n != 4294967295u32 { nbrs.push(n) } else { exposed += area_z }
+        } else { exposed += area_z }
+        if iz + 1u32 < nz {
+            let n = slot_to_cell[(((iz + 1u32) * ny + iy) * nx + ix).to_u64()]
+            if n != 4294967295u32 { nbrs.push(n) } else { exposed += area_z }
+        } else { exposed += area_z }
+
+        cells[i].surface_area_m2 = exposed
+        cells[i].is_surface = exposed > 0.0
+        cells[i].neighbors = nbrs
+    }
+
+    CellGrid { nx, ny, nz, cell_size, origin: mesh.aabb_min, cells }
+}
+
+priv fn clamp_u32(v: i64, lo: u32, hi: u32) -> u32 {
+    if v < lo.to_i64() { lo } else if v > hi.to_i64() { hi } else { v.to_u32() }
+}

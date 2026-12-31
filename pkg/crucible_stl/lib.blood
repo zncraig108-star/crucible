@@ -1,9 +1,141 @@
+/// Multi-physics STL ingestion: Binary & ASCII parsing, exact closed-mesh mass & inertia tensor,
+/// convex hull extraction, and internal 3D thermal/electrical/stress cell voxelization.
 namespace crucible_stl
 
-pub fn greet() -> str {
-    "hello from crucible_stl\n"
+/// Single triangle facet in SI meters.
+@derive(Copy)
+pub struct StlTriangle {
+    pub normal: math.DVec3
+    pub v0: math.DVec3
+    pub v1: math.DVec3
+    pub v2: math.DVec3
 }
 
-test "greets" {
-    assert greet() == "hello from crucible_stl\n"
+/// Parsed triangle mesh with axis-aligned bounds.
+pub struct StlMesh {
+    pub name: str
+    pub triangles: Vec<StlTriangle>
+    pub aabb_min: math.DVec3
+    pub aabb_max: math.DVec3
+}
+
+/// Exact closed-mesh mass properties computed via signed-tetrahedron divergence theorem.
+pub struct MassProperties {
+    pub volume_m3: f64
+    pub mass_kg: f64
+    pub centroid: math.DVec3
+    /// Symmetric 3x3 inertia tensor in the body's centroid-centered local frame (kg * m^2).
+    pub inertia_diag: math.DVec3  // (Ixx, Iyy, Izz)
+    pub inertia_off: math.DVec3   // (Ixy, Ixz, Iyz)
+    pub inertia_tensor: math.DMat3
+}
+
+/// One internal multi-physics cell inside an ingested STL or primitive solid.
+/// Carries thermal energy, electrical potential, and structural stress gradients inside arbitrary geometry.
+pub struct InternalCell {
+    pub ix: u32
+    pub iy: u32
+    pub iz: u32
+    pub local_pos: math.DVec3
+    pub volume_m3: f64
+    pub surface_area_m2: f64
+    pub is_surface: bool
+    pub temp_k: f64
+    pub voltage_v: f64
+    pub current_density: f64
+    pub stress_ratio: f64
+    pub melt_fraction: f64
+    pub intact: bool
+    pub neighbors: Vec<u32>
+}
+
+/// Connected 3D internal cell grid generated inside any imported STL geometry.
+pub struct CellGrid {
+    pub nx: u32
+    pub ny: u32
+    pub nz: u32
+    pub cell_size: math.DVec3
+    pub origin: math.DVec3
+    pub cells: Vec<InternalCell>
+}
+
+/// Complete physicalized STL part ready to spawn into the rigid-body, thermal, electrical, and render worlds.
+pub struct IngestedStlPart {
+    pub mesh: StlMesh
+    pub mass_props: MassProperties
+    pub half_extents: math.DVec3
+    pub hull_points: Vec<math.DVec3>
+    pub cell_grid: CellGrid
+    pub material_id: u32
+}
+
+/// Ingestion options for STL files (default assumes mm -> m scale and 6x6x6 internal multi-physics grid).
+@derive(Copy)
+pub struct IngestOptions {
+    pub scale_to_m: f64 = 1.0
+    pub max_grid_dim: u32 = 6u32
+    pub initial_temp_k: f64 = crucible_materials.T_REF_K
+}
+
+/// Recomputes AABB bounds for a list of triangles.
+pub fn compute_bounds(tris: [StlTriangle]) -> (math.DVec3, math.DVec3) {
+    if tris.len() == 0 {
+        return (math.DVec3.ZERO, math.DVec3.ZERO)
+    }
+    let min_x = tris[0].v0.x
+    let min_y = tris[0].v0.y
+    let min_z = tris[0].v0.z
+    let max_x = min_x
+    let max_y = min_y
+    let max_z = min_z
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let verts = [t.v0, t.v1, t.v2]
+        for j in 0..3u64 {
+            let v = verts[j]
+            if v.x < min_x { min_x = v.x }
+            if v.y < min_y { min_y = v.y }
+            if v.z < min_z { min_z = v.z }
+            if v.x > max_x { max_x = v.x }
+            if v.y > max_y { max_y = v.y }
+            if v.z > max_z { max_z = v.z }
+        }
+    }
+    (math.DVec3.new(min_x, min_y, min_z), math.DVec3.new(max_x, max_y, max_z))
+}
+
+/// Full ingestion pipeline: parses Binary or ASCII STL bytes, assigns chosen physical material,
+/// computes exact closed-mesh mass & inertia tensor, re-centers mesh at COM, extracts convex hull,
+/// and builds the internal 3D thermal/electrical/stress cell grid.
+pub fn ingest_stl(
+    bytes: [u8],
+    material_id: u32,
+    reg: crucible_materials.MaterialRegistry,
+    opts: IngestOptions
+) -> Result<IngestedStlPart, str> {
+    let .Some(mat) = reg.get_props(material_id) else {
+        return .Err("unknown material id")
+    }
+    let parsed = match parse_stl(bytes, opts.scale_to_m) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let mp = compute_mass_properties(parsed.triangles.view_of(), mat.density)
+    let centered = recenter_mesh(move parsed, mp.centroid)
+    let ext = centered.aabb_max.sub(centered.aabb_min).scale(0.5)
+    let half_extents = math.DVec3.new(
+        if ext.x < 1.0e-4 { 1.0e-4 } else { ext.x },
+        if ext.y < 1.0e-4 { 1.0e-4 } else { ext.y },
+        if ext.z < 1.0e-4 { 1.0e-4 } else { ext.z },
+    )
+    let hull_points = extract_convex_hull_points(centered.triangles.view_of())
+    let cell_grid = voxelize_internal_cells(centered, opts.max_grid_dim, opts.initial_temp_k)
+    .Ok(IngestedStlPart {
+        mesh: move centered
+        mass_props: mp
+        half_extents
+        hull_points
+        cell_grid
+        material_id
+    })
 }

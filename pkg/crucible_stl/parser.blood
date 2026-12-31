@@ -1,0 +1,197 @@
+/// Binary & ASCII STL parser and encoder (pure Blood, caps: []).
+namespace crucible_stl
+
+/// Decodes IEEE-754 single-precision bits (`u32`) into `f64`.
+pub fn ieee754_f32_bits_to_f64(bits: u32) -> f64 {
+    let sign: f64 = if (bits >> 31u32) != 0u32 { -1.0 } else { 1.0 }
+    let exp = ((bits >> 23u32) & 255u32).to_i64()
+    let mant = (bits & 8388607u32).to_f64()
+    if exp == 0 {
+        if mant == 0.0 { return if sign < 0.0 { -0.0 } else { 0.0 } }
+        return sign * (mant / 8388608.0) * std.f64.exp2(-126.0)
+    }
+    if exp == 255 {
+        return 0.0
+    }
+    sign * (1.0 + mant / 8388608.0) * std.f64.exp2((exp - 127).to_f64())
+}
+
+/// Encodes a finite `f64` into IEEE-754 single-precision bits (`u32`).
+pub fn f64_to_ieee754_f32_bits(val: f64) -> u32 {
+    if !std.f64.is_finite(val) || val == 0.0 { return 0u32 }
+    let sign: u32 = if val < 0.0 { 2147483648u32 } else { 0u32 }
+    let a = std.f64.abs(val)
+    let e_f = std.f64.floor(std.f64.log2(a))
+    let e_i = e_f.to_i64()
+    if e_i < -126 { return sign }
+    if e_i > 127 { return sign | (254u32 << 23u32) | 8388607u32 }
+    let scaled = a / std.f64.exp2(e_f)
+    let frac = (scaled - 1.0) * 8388608.0 + 0.5
+    let m = frac.to_u64()
+    let exp_biased = (e_i + 127).to_u32()
+    if m >= 8388608u64 {
+        let next_exp = exp_biased + 1u32
+        return sign | (next_exp << 23u32)
+    }
+    sign | (exp_biased << 23u32) | (m.to_u32() & 8388607u32)
+}
+
+priv fn read_f32_le(bytes: [u8], at: u64) -> f64 {
+    let bits = std.bytes.load_u32_le(bytes, at)
+    ieee754_f32_bits_to_f64(bits)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn split_ascii_tokens(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        while i < n && is_ascii_ws(bytes[i]) { i += 1 }
+        let start = i
+        while i < n && !is_ascii_ws(bytes[i]) { i += 1 }
+        if i > start {
+            if (try std.text.from_utf8(bytes[start..i].to_vec())).ok() is .Some(tok) {
+                out.push(tok)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_f64_tok(tok: str) -> Option<f64> {
+    (try std.num.parse_f64(tok)).ok()
+}
+
+/// Auto-detects Binary vs ASCII STL and parses all facets scaled by `scale_to_m`.
+pub fn parse_stl(bytes: [u8], scale_to_m: f64) -> Result<StlMesh, str> {
+    if !(scale_to_m > 0.0) || !std.f64.is_finite(scale_to_m) {
+        return .Err("scale_to_m must be finite and positive")
+    }
+    if bytes.len() < 15 {
+        return .Err("STL payload too small")
+    }
+    // Check exact binary STL length first (handles binary STLs whose 80-byte header begins with "solid")
+    if bytes.len() >= 84 {
+        let tri_count = std.bytes.load_u32_le(bytes, 80u64).to_u64()
+        if tri_count > 0 && tri_count <= 2_000_000 && 84 + tri_count * 50 == bytes.len() {
+            return parse_binary_stl(bytes, tri_count, scale_to_m)
+        }
+    }
+    parse_ascii_stl(bytes, scale_to_m)
+}
+
+priv fn parse_binary_stl(bytes: [u8], tri_count: u64, scale: f64) -> Result<StlMesh, str> {
+    let tris: Vec<StlTriangle> = Vec.with_capacity<StlTriangle>(tri_count)
+    for i in 0..tri_count {
+        let base = 84 + i * 50
+        let nx = read_f32_le(bytes, base)
+        let ny = read_f32_le(bytes, base + 4)
+        let nz = read_f32_le(bytes, base + 8)
+        let v0 = math.DVec3.new(
+            read_f32_le(bytes, base + 12) * scale,
+            read_f32_le(bytes, base + 16) * scale,
+            read_f32_le(bytes, base + 20) * scale,
+        )
+        let v1 = math.DVec3.new(
+            read_f32_le(bytes, base + 24) * scale,
+            read_f32_le(bytes, base + 28) * scale,
+            read_f32_le(bytes, base + 32) * scale,
+        )
+        let v2 = math.DVec3.new(
+            read_f32_le(bytes, base + 36) * scale,
+            read_f32_le(bytes, base + 40) * scale,
+            read_f32_le(bytes, base + 44) * scale,
+        )
+        let raw_n = math.DVec3.new(nx, ny, nz)
+        let normal = if raw_n.dot(raw_n) > 1.0e-12 {
+            raw_n.normalize_or_zero()
+        } else {
+            v1.sub(v0).cross(v2.sub(v0)).normalize_or_zero()
+        }
+        tris.push(StlTriangle { normal, v0, v1, v2 })
+    }
+    let (bmin, bmax) = compute_bounds(tris.view_of())
+    .Ok(StlMesh { name: "binary_stl", triangles: tris, aabb_min: bmin, aabb_max: bmax })
+}
+
+priv fn parse_ascii_stl(bytes: [u8], scale: f64) -> Result<StlMesh, str> {
+    let toks = split_ascii_tokens(bytes)
+    if toks.len() < 5 || toks[0] != "solid" {
+        return .Err("not a valid binary or ASCII STL")
+    }
+    let name = if toks[1] != "facet" && toks[1] != "endsolid" { toks[1].clone() } else { "ascii_stl" }
+    let tris: Vec<StlTriangle> = []
+    let i: u64 = 1
+    let cur_n = math.DVec3.Y
+    let verts: Vec<math.DVec3> = []
+
+    while i < toks.len() {
+        let t = toks[i]
+        if t == "normal" && i + 3 < toks.len() {
+            let .Some(nx) = parse_f64_tok(toks[i + 1]) else { return .Err("bad normal x") }
+            let .Some(ny) = parse_f64_tok(toks[i + 2]) else { return .Err("bad normal y") }
+            let .Some(nz) = parse_f64_tok(toks[i + 3]) else { return .Err("bad normal z") }
+            cur_n = math.DVec3.new(nx, ny, nz)
+            i += 4
+        } else if t == "vertex" && i + 3 < toks.len() {
+            let .Some(vx) = parse_f64_tok(toks[i + 1]) else { return .Err("bad vertex x") }
+            let .Some(vy) = parse_f64_tok(toks[i + 2]) else { return .Err("bad vertex y") }
+            let .Some(vz) = parse_f64_tok(toks[i + 3]) else { return .Err("bad vertex z") }
+            verts.push(math.DVec3.new(vx * scale, vy * scale, vz * scale))
+            if verts.len() == 3 {
+                let v0 = verts[0]
+                let v1 = verts[1]
+                let v2 = verts[2]
+                let normal = if cur_n.dot(cur_n) > 1.0e-12 {
+                    cur_n.normalize_or_zero()
+                } else {
+                    v1.sub(v0).cross(v2.sub(v0)).normalize_or_zero()
+                }
+                tris.push(StlTriangle { normal, v0, v1, v2 })
+                verts.clear()
+            }
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+
+    if tris.len() == 0 {
+        return .Err("ASCII STL contained no triangles")
+    }
+    let (bmin, bmax) = compute_bounds(tris.view_of())
+    .Ok(StlMesh { name, triangles: tris, aabb_min: bmin, aabb_max: bmax })
+}
+
+/// Encodes an `StlMesh` to standard Binary STL bytes (80-byte header + count + 50-byte facets).
+pub fn encode_binary_stl(mesh: StlMesh) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // 80-byte header
+    let hdr = "Crucible Procedural STL"
+    let hbytes: [u8] = hdr
+    for i in 0..80u64 {
+        if i < hbytes.len() { b.push_byte(hbytes[i]) } else { b.push_byte(0u8) }
+    }
+    b.push_u32_le(mesh.triangles.len().to_u32())
+    for i in 0..mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.normal.x))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.normal.y))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.normal.z))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.v0.x))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.v0.y))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.v0.z))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.v1.x))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.v1.y))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.v1.z))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.v2.x))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.v2.y))
+        b.push_u32_le(f64_to_ieee754_f32_bits(t.v2.z))
+        b.push_u16_le(0u16)
+    }
+    b.view_of().to_vec()
+}

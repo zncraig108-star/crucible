@@ -1,0 +1,156 @@
+/// Exact closed-mesh volume, center of mass, and 3x3 inertia tensor integration
+/// using the signed-tetrahedron divergence theorem (Eberly / Tonon exact formulas).
+namespace crucible_stl
+
+/// Computes exact volume, mass, centroid, and centroid-centered 3x3 inertia tensor.
+/// Falls back cleanly to AABB box inertia if an imported STL is open or degenerate.
+pub fn compute_mass_properties(tris: [StlTriangle], density: f64) -> MassProperties {
+    if tris.len() == 0 {
+        let diag = math.DVec3.splat(1.0e-6)
+        return MassProperties {
+            volume_m3: 1.0e-9
+            mass_kg: density * 1.0e-9
+            centroid: math.DVec3.ZERO
+            inertia_diag: diag
+            inertia_off: math.DVec3.ZERO
+            inertia_tensor: make_sym_mat3(diag, math.DVec3.ZERO)
+        }
+    }
+
+    // Pass 1: Signed volume and center of mass about origin.
+    let vol6: f64 = 0.0
+    let cx_acc: f64 = 0.0
+    let cy_acc: f64 = 0.0
+    let cz_acc: f64 = 0.0
+
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let det = t.v0.dot(t.v1.cross(t.v2))
+        vol6 += det
+        cx_acc += det * (t.v0.x + t.v1.x + t.v2.x)
+        cy_acc += det * (t.v0.y + t.v1.y + t.v2.y)
+        cz_acc += det * (t.v0.z + t.v1.z + t.v2.z)
+    }
+
+    let sign: f64 = if vol6 < 0.0 { -1.0 } else { 1.0 }
+    let abs_vol = std.f64.abs(vol6) / 6.0
+
+    let (bmin, bmax) = compute_bounds(tris)
+    let ext = bmax.sub(bmin)
+    let bbox_vol = std.f64.max(ext.x, 1.0e-4) * std.f64.max(ext.y, 1.0e-4) * std.f64.max(ext.z, 1.0e-4)
+
+    // Guard against unclosed or zero-thickness STLs
+    if abs_vol < bbox_vol * 1.0e-5 {
+        let centroid = bmin.add(bmax).scale(0.5)
+        let mass = density * bbox_vol
+        let sx = std.f64.max(ext.x, 1.0e-4)
+        let sy = std.f64.max(ext.y, 1.0e-4)
+        let sz = std.f64.max(ext.z, 1.0e-4)
+        let diag = math.DVec3.new(
+            mass * (sy * sy + sz * sz) / 12.0,
+            mass * (sx * sx + sz * sz) / 12.0,
+            mass * (sx * sx + sy * sy) / 12.0,
+        )
+        return MassProperties {
+            volume_m3: bbox_vol
+            mass_kg: mass
+            centroid
+            inertia_diag: diag
+            inertia_off: math.DVec3.ZERO
+            inertia_tensor: make_sym_mat3(diag, math.DVec3.ZERO)
+        }
+    }
+
+    let centroid = math.DVec3.new(
+        cx_acc / (4.0 * vol6),
+        cy_acc / (4.0 * vol6),
+        cz_acc / (4.0 * vol6),
+    )
+
+    // Pass 2: Exact second moments of each tetrahedron translated to centroid frame.
+    // For tetrahedron (0, a, b, c) with signed volume V_t = det / 6:
+    //   int x^2 dV = (det / 60) * (ax^2 + bx^2 + cx^2 + ax*bx + bx*cx + cx*ax)
+    //   int x*y dV = (det / 120) * (2*ax*ay + 2*bx*by + 2*cx*cy + ax*by + ay*bx + bx*cy + by*cx + cx*ay + cy*ax)
+    let xx_acc: f64 = 0.0
+    let yy_acc: f64 = 0.0
+    let zz_acc: f64 = 0.0
+    let xy_acc: f64 = 0.0
+    let xz_acc: f64 = 0.0
+    let yz_acc: f64 = 0.0
+
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let a = t.v0.sub(centroid)
+        let b = t.v1.sub(centroid)
+        let c = t.v2.sub(centroid)
+        let det = sign * a.dot(b.cross(c))
+        let w_diag = det / 60.0
+        let w_off = det / 120.0
+
+        xx_acc += w_diag * (a.x * a.x + b.x * b.x + c.x * c.x + a.x * b.x + b.x * c.x + c.x * a.x)
+        yy_acc += w_diag * (a.y * a.y + b.y * b.y + c.y * c.y + a.y * b.y + b.y * c.y + c.y * a.y)
+        zz_acc += w_diag * (a.z * a.z + b.z * b.z + c.z * c.z + a.z * b.z + b.z * c.z + c.z * a.z)
+
+        xy_acc += w_off * (
+            2.0 * a.x * a.y + 2.0 * b.x * b.y + 2.0 * c.x * c.y
+            + a.x * b.y + a.y * b.x + b.x * c.y + b.y * c.x + c.x * a.y + c.y * a.x
+        )
+        xz_acc += w_off * (
+            2.0 * a.x * a.z + 2.0 * b.x * b.z + 2.0 * c.x * c.z
+            + a.x * b.z + a.z * b.x + b.x * c.z + b.z * c.x + c.x * a.z + c.z * a.x
+        )
+        yz_acc += w_off * (
+            2.0 * a.y * a.z + 2.0 * b.y * b.z + 2.0 * c.y * c.z
+            + a.y * b.z + a.z * b.y + b.y * c.z + b.z * c.y + c.y * a.z + c.z * a.y
+        )
+    }
+
+    let mass = density * abs_vol
+    let min_i = mass * 1.0e-7
+    let ixx = std.f64.max(density * (yy_acc + zz_acc), min_i)
+    let iyy = std.f64.max(density * (xx_acc + zz_acc), min_i)
+    let izz = std.f64.max(density * (xx_acc + yy_acc), min_i)
+    let ixy = -density * xy_acc
+    let ixz = -density * xz_acc
+    let iyz = -density * yz_acc
+
+    let diag = math.DVec3.new(ixx, iyy, izz)
+    let off = math.DVec3.new(ixy, ixz, iyz)
+    MassProperties {
+        volume_m3: abs_vol
+        mass_kg: mass
+        centroid
+        inertia_diag: diag
+        inertia_off: off
+        inertia_tensor: make_sym_mat3(diag, off)
+    }
+}
+
+pub fn make_sym_mat3(diag: math.DVec3, off: math.DVec3) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.new(diag.x, off.x, off.y),
+        math.DVec3.new(off.x, diag.y, off.z),
+        math.DVec3.new(off.y, off.z, diag.z),
+    )
+}
+
+/// Translates all mesh vertices so the exact center of mass lies at the local origin.
+pub fn recenter_mesh(move m: StlMesh, centroid: math.DVec3) -> StlMesh {
+    let tris: Vec<StlTriangle> = Vec.with_capacity<StlTriangle>(m.triangles.len())
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        tris.push(StlTriangle {
+            normal: t.normal
+            v0: t.v0.sub(centroid)
+            v1: t.v1.sub(centroid)
+            v2: t.v2.sub(centroid)
+        })
+    }
+    let (bmin, bmax) = compute_bounds(tris.view_of())
+    StlMesh {
+        name: m.name.clone()
+        triangles: tris
+        aabb_min: bmin
+        aabb_max: bmax
+    }
+}
