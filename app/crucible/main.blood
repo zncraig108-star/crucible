@@ -1,13 +1,181 @@
+/// Crucible — Native 3D Multi-Physics Engineering Simulator Entry Point.
+/// Supports interactive desktop window mode AND headless GPU verification (`--headless-render`).
 namespace crucible
 
-pub fn greet() -> str {
-    "hello from crucible\n"
+pub const WIN_W: f32 = 1280.0
+pub const WIN_H: f32 = 720.0
+pub const VP_W: u32 = 938u32
+pub const VP_H: u32 = 574u32
+
+priv struct CliOpts {
+    pub mode: crucible_modes.GameMode
+    pub overlay: crucible_render.OverlayMode
+    pub sim_steps: u64
+    pub trigger_detonate: bool
+    pub open_settings: bool
+    pub open_pcb: bool
+    pub sim_bench_only: bool
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+priv fn parse_cli() -> CliOpts needs { std.sys.Env } {
+    let opts = CliOpts {
+        mode: .OpenCrucible
+        overlay: .Pbr
+        sim_steps: 12u64
+        trigger_detonate: false
+        open_settings: false
+        open_pcb: false
+        sim_bench_only: false
+    }
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        if a == "--mode" {
+            if std.sys.Env.arg(i + 1) is .Some(v) {
+                if crucible_modes.GameMode.from_slug(v) is .Some(m) { opts.mode = m }
+                i += 2; continue
+            }
+        } else if a == "--overlay" {
+            if std.sys.Env.arg(i + 1) is .Some(v) {
+                if v == "thermal" { opts.overlay = .ThermalIr }
+                else if v == "electrical" { opts.overlay = .Electrical }
+                else if v == "stress" { opts.overlay = .StructuralStress }
+                else if v == "aero" { opts.overlay = .AeroFlow }
+                else if v == "blast" { opts.overlay = .BlastPressure }
+                else if v == "xray" { opts.overlay = .PcbXRay }
+                else { opts.overlay = .Pbr }
+                i += 2; continue
+            }
+        } else if a == "--steps" {
+            if std.sys.Env.arg(i + 1) is .Some(v) {
+                if (try std.num.parse_u64(v)).ok() is .Some(n) { opts.sim_steps = n }
+                i += 2; continue
+            }
+        } else if a == "--detonate" {
+            opts.trigger_detonate = true
+        } else if a == "--settings-open" {
+            opts.open_settings = true
+        } else if a == "--pcb-open" {
+            opts.open_pcb = true
+        } else if a == "--sim-bench" {
+            opts.sim_bench_only = true
+        }
+        i += 1
+    }
+    opts
 }
 
-test "greets" {
-    assert greet() == "hello from crucible\n"
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, crucible_render.R3dNative } {
+        run_crucible()
+    }
+}
+
+priv fn run_crucible() -> u8 needs { std.sys.Env, std.sys.Stdio, ui.WindowHost, crucible_render.R3dNative } {
+    let cli = parse_cli()
+
+    // Pure headless physics benchmark mode (no window required)
+    if cli.sim_bench_only {
+        let s = crucible_modes.build_mode_showcase(cli.mode)
+        if cli.trigger_detonate {
+            s.rc.armed = true
+            s.rc.detonate_trigger = true
+        }
+        for _ in 0..cli.sim_steps {
+            s.step(1.0 / 60.0)
+        }
+        let summary = "Crucible Bench [${s.mode.title()}]: steps=${s.step_count} bodies=${s.physics.bodies.len()} fractures=${s.physics.total_fractures} det=${s.aero.total_detonations} power=${s.circuits.total_power_w.to_i64()}W challenge=${s.challenge.completed}\n"
+        let out_b: [u8] = summary
+        let _ = try std.sys.Stdio.write_out(out_b)
+        return 0u8
+    }
+
+    // Open native GPU window (`pkg/ui` handles --headless-render out.png --frames N automatically!)
+    let sh = ui.Window.open(WIN_W, WIN_H, "Crucible — 3D Multi-Physics Engineering Simulator", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("crucible: could not open native GPU window")
+        return 2u8
+    }
+    let _ = sh.font(ui.FACE_USER, "DejaVu Sans", 2u8)
+
+    // Initialize our wgpu-native HD Procedural PBR 3D Renderer
+    let .Some(ren) = crucible_render.Renderer3D.open() else {
+        std.sys.Stdio.eprintln("crucible: failed to initialize wgpu-native 3D PBR engine")
+        sh.close()
+        return 3u8
+    }
+
+    let vp_bytes = (VP_W * VP_H * 4u32).to_u64()
+    let frame_rgba: buf<u8> = std.buf.filled<u8>(vp_bytes, 0u8)
+
+    let app = CrucibleApp.new(cli.mode, cli.overlay, ui.ImageId.none(), VP_W, VP_H)
+    if cli.open_settings { app.show_settings = true }
+    if cli.open_pcb { app.show_pcb_editor = true }
+
+    // Pre-advance showcase simulation if requested via CLI (great for capturing mid-blast/mid-flight PNGs!)
+    for step_i in 0..cli.sim_steps {
+        if cli.trigger_detonate && step_i == cli.sim_steps / 2 {
+            app.session.rc.armed = true
+            app.session.rc.detonate_trigger = true
+        }
+        app.session.step(1.0 / 60.0)
+    }
+
+    // Render initial 3D HD PBR frame and upload directly into native GPU texture!
+    let _ = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut frame_rgba, 0u64, vp_bytes)
+        render_session_frame(mut ren, app.session, app.cam, app.gfx, VP_W, VP_H, mut dst)
+    }
+    let vp_img = {
+        let src: [u8] = std.buf.slice_u8(frame_rgba, 0u64, vp_bytes)
+        sh.upload_image(src, VP_W.to_u64(), VP_H.to_u64())
+    }
+    app.viewport_img = vp_img
+
+    let scene = ui.Scene.open<Msg>(128, WIN_W, WIN_H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.2 }
+
+    // Initial layout & present
+    scene.input_with(mut app, .Tick { now_ns: 16_000_000u64 }, draw_app, on_msg)
+    let init_kind = scene.step_with(app, mut sh, text, draw_app)
+    if !(init_kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut scene, init_kind, true)
+    }
+
+    // Main real-time 60 Hz simulation + HD PBR render + native UI loop
+    let open = true
+    while open {
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_inputs_with(16u64, mut into, mut scene, mut app, text, draw_app, on_msg)
+        }
+        if open {
+            app.frame_counter += 1
+            if !app.session.paused {
+                app.session.step(1.0 / 60.0)
+                app.dirty_render = true
+            }
+            if app.dirty_render {
+                let _ = {
+                    let dst: [u8] = std.buf.slice_u8_mut(mut frame_rgba, 0u64, vp_bytes)
+                    render_session_frame(mut ren, app.session, app.cam, app.gfx, VP_W, VP_H, mut dst)
+                }
+                let next_img = {
+                    let src: [u8] = std.buf.slice_u8(frame_rgba, 0u64, vp_bytes)
+                    sh.replace_image(app.viewport_img, src, VP_W.to_u64(), VP_H.to_u64())
+                }
+                app.viewport_img = next_img
+                app.dirty_render = false
+            }
+            scene.input_with(mut app, .Tick { now_ns: app.frame_counter * 16_666_667u64 }, draw_app, on_msg)
+            let kind = scene.step_with(app, mut sh, text, draw_app)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut scene, kind, true)
+            }
+        }
+    }
+
+    ren.close()
+    sh.close()
+    0u8
 }

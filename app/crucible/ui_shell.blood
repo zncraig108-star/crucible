@@ -1,0 +1,617 @@
+/// Native Blood `pkg/ui` Desktop Interface for Crucible:
+/// - 7 Branded Proving Ground Modes + Challenge HUD
+/// - Live Hardware-Accelerated HD 3D PBR Viewport (`ui.ImageId.external`)
+/// - Integrated 2D Multi-Layer PCB Editor & Real-Time Oscilloscope (`ui.canvas`)
+/// - Zero-Restart Live Settings Drawer (Graphics, Physics/Env, Controls/Units)
+namespace crucible
+
+@derive(Copy, Eq, Show)
+pub enum SettingsTab {
+    Graphics
+    Physics
+    Controls
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    SelectMode { idx: u8 }
+    SelectOverlay { idx: u8 }
+    TogglePlay
+    StepOnce
+    ResetMode
+    SetTimeScale { idx: u8 }
+    ToggleSettings
+    SelectSettingsTab { tab: SettingsTab }
+    TogglePcbEditor
+    // Live Zero-Restart Graphics Settings
+    CycleRenderScale
+    CycleProceduralDetail
+    CycleShadowRes
+    ToggleMsaa
+    ToggleSsao
+    ToggleBloom
+    AdjustExposure { delta: i8 }
+    AdjustOverlayBlend { delta: i8 }
+    // Live Zero-Restart Physics & Environment Settings
+    CycleGravity
+    CycleDebrisCap
+    AdjustWind { delta: i8 }
+    CycleUnits
+    AdjustFov { delta: i8 }
+    // Camera Controls
+    OrbitYaw { dir: i8 }
+    OrbitPitch { dir: i8 }
+    ZoomCam { dir: i8 }
+    // Builder, STL Importer & Material Picker
+    CycleMaterial { dir: i8 }
+    SpawnBrick
+    SpawnC4
+    ImportProceduralStl
+    AddPcbTrace
+    // Drone Flight Controller & Ordnance
+    ToggleArm
+    ToggleLuaFirmware
+    AdjustTargetAlt { delta: i8 }
+    TriggerDetonate
+    Quit
+}
+
+pub struct CrucibleApp {
+    pub session: crucible_modes.CrucibleSession
+    pub cam: crucible_render.OrbitCamera
+    pub gfx: crucible_render.GraphicsSettings
+    pub viewport_img: ui.ImageId
+    pub vp_w: u32
+    pub vp_h: u32
+    pub show_settings: bool
+    pub settings_tab: SettingsTab
+    pub show_pcb_editor: bool
+    pub use_imperial: bool
+    pub last_status_toast: str
+    pub dirty_render: bool
+    pub frame_counter: u64
+}
+
+pub fn CrucibleApp.new(
+    mode: crucible_modes.GameMode,
+    overlay: crucible_render.OverlayMode,
+    viewport_img: ui.ImageId,
+    vp_w: u32,
+    vp_h: u32
+) -> CrucibleApp {
+    let session = crucible_modes.build_mode_showcase(mode)
+    let gfx = crucible_render.GraphicsSettings { overlay_mode: overlay }
+    let show_pcb = mode is crucible_modes.GameMode.CircuitFoundry
+    CrucibleApp {
+        session
+        cam: default_camera_for_mode(mode)
+        gfx
+        viewport_img
+        vp_w
+        vp_h
+        show_settings: false
+        settings_tab: .Graphics
+        show_pcb_editor: show_pcb
+        use_imperial: false
+        last_status_toast: "0 KB disk textures | Mathematical HD PBR active"
+        dirty_render: true
+        frame_counter: 0u64
+    }
+}
+
+priv fn mode_by_idx(idx: u8) -> crucible_modes.GameMode {
+    if idx == 0u8 { .OpenCrucible }
+    else if idx == 1u8 { .CircuitFoundry }
+    else if idx == 2u8 { .SpanWorks }
+    else if idx == 3u8 { .CitadelSiege }
+    else if idx == 4u8 { .AeroLab }
+    else if idx == 5u8 { .BlastRange }
+    else { .MaterialsBench }
+}
+
+priv fn overlay_by_idx(idx: u8) -> crucible_render.OverlayMode {
+    if idx == 0u8 { .Pbr }
+    else if idx == 1u8 { .ThermalIr }
+    else if idx == 2u8 { .Electrical }
+    else if idx == 3u8 { .StructuralStress }
+    else if idx == 4u8 { .AeroFlow }
+    else if idx == 5u8 { .BlastPressure }
+    else { .PcbXRay }
+}
+
+pub fn on_msg(mut app: CrucibleApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .SelectMode { idx } => {
+            let m = mode_by_idx(idx)
+            app.session = crucible_modes.build_mode_showcase(m)
+            app.cam = default_camera_for_mode(m)
+            app.show_pcb_editor = (m is crucible_modes.GameMode.CircuitFoundry)
+            app.last_status_toast = "Loaded ${m.title()}"
+            app.dirty_render = true
+        }
+        .SelectOverlay { idx } => {
+            app.gfx.overlay_mode = overlay_by_idx(idx)
+            app.last_status_toast = "Overlay -> ${app.gfx.overlay_mode.label()} (live)"
+            app.dirty_render = true
+        }
+        .TogglePlay => {
+            app.session.paused = !app.session.paused
+            app.last_status_toast = if app.session.paused { "Simulation Paused" } else { "Simulation Running" }
+        }
+        .StepOnce => {
+            let was_paused = app.session.paused
+            app.session.paused = false
+            app.session.step(1.0 / 60.0)
+            app.session.paused = was_paused
+            app.dirty_render = true
+        }
+        .ResetMode => {
+            let m = app.session.mode
+            app.session = crucible_modes.build_mode_showcase(m)
+            app.cam = default_camera_for_mode(m)
+            app.last_status_toast = "Reset ${m.title()}"
+            app.dirty_render = true
+        }
+        .SetTimeScale { idx } => {
+            if idx == 0u8 { app.session.time_scale = 0.001 }
+            else if idx == 1u8 { app.session.time_scale = 0.1 }
+            else if idx == 2u8 { app.session.time_scale = 1.0 }
+            else { app.session.time_scale = 2.0 }
+            app.last_status_toast = "Time scale updated live"
+        }
+        .ToggleSettings => { app.show_settings = !app.show_settings }
+        .SelectSettingsTab { tab } => { app.settings_tab = tab }
+        .TogglePcbEditor => { app.show_pcb_editor = !app.show_pcb_editor }
+
+        // --- LIVE ZERO-RESTART GRAPHICS SETTINGS ---
+        .CycleRenderScale => {
+            app.gfx.render_scale = if app.gfx.render_scale < 0.7 { 0.75 }
+                else if app.gfx.render_scale < 0.95 { 1.0 }
+                else if app.gfx.render_scale < 1.4 { 1.5 }
+                else { 0.5 }
+            app.last_status_toast = "Render scale -> ${(app.gfx.render_scale * 100.0).to_i64()}% (no restart)"
+            app.dirty_render = true
+        }
+        .CycleProceduralDetail => {
+            app.gfx.procedural_detail = if app.gfx.procedural_detail >= 4u32 { 1u32 } else { app.gfx.procedural_detail + 1u32 }
+            app.last_status_toast = "Procedural HD octaves -> ${app.gfx.procedural_detail} (no restart)"
+            app.dirty_render = true
+        }
+        .CycleShadowRes => {
+            app.gfx.shadow_res = if app.gfx.shadow_res <= 512u32 { 1024u32 }
+                else if app.gfx.shadow_res <= 1024u32 { 2048u32 }
+                else { 512u32 }
+            app.last_status_toast = "Shadow map -> ${app.gfx.shadow_res}px (no restart)"
+            app.dirty_render = true
+        }
+        .ToggleMsaa => {
+            app.gfx.msaa_samples = if app.gfx.msaa_samples >= 4u32 { 1u32 } else { 4u32 }
+            app.last_status_toast = "MSAA -> ${app.gfx.msaa_samples}x (no restart)"
+            app.dirty_render = true
+        }
+        .ToggleSsao => {
+            app.gfx.ssao_enabled = !app.gfx.ssao_enabled
+            app.dirty_render = true
+        }
+        .ToggleBloom => {
+            app.gfx.bloom_enabled = !app.gfx.bloom_enabled
+            app.dirty_render = true
+        }
+        .AdjustExposure { delta } => {
+            let next = app.gfx.exposure + delta.to_f32() * 0.15
+            app.gfx.exposure = if next < 0.4 { 0.4 } else if next > 2.5 { 2.5 } else { next }
+            app.dirty_render = true
+        }
+        .AdjustOverlayBlend { delta } => {
+            let next = app.gfx.overlay_blend + delta.to_f32() * 0.15
+            app.gfx.overlay_blend = if next < 0.0 { 0.0 } else if next > 1.0 { 1.0 } else { next }
+            app.dirty_render = true
+        }
+
+        // --- LIVE ZERO-RESTART PHYSICS & CONTROLS ---
+        .CycleGravity => {
+            let next = match app.session.gravity_preset {
+                .Earth => crucible_modes.GravityPreset.Moon
+                .Moon => crucible_modes.GravityPreset.Mars
+                .Mars => crucible_modes.GravityPreset.ZeroG
+                .ZeroG => crucible_modes.GravityPreset.Earth
+            }
+            app.session.set_gravity(next)
+            app.last_status_toast = "Gravity -> ${next.label()}"
+        }
+        .CycleDebrisCap => {
+            let c = app.session.physics.config.max_debris
+            app.session.physics.config.max_debris = if c <= 32u32 { 128u32 } else if c <= 128u32 { 256u32 } else { 32u32 }
+            app.session.physics.enforce_debris_budget()
+        }
+        .AdjustWind { delta } => {
+            let cur = app.session.aero.wind.base_wind.x + delta.to_f64() * 3.0
+            app.session.aero.wind.base_wind = math.DVec3.new(cur, 0.0, app.session.aero.wind.base_wind.z)
+        }
+        .CycleUnits => { app.use_imperial = !app.use_imperial }
+        .AdjustFov { delta } => {
+            let next = app.cam.fov_deg + delta.to_f32() * 4.0
+            app.cam.fov_deg = if next < 28.0 { 28.0 } else if next > 80.0 { 80.0 } else { next }
+            app.dirty_render = true
+        }
+
+        // --- CAMERA ---
+        .OrbitYaw { dir } => { app.cam.yaw_rad += dir.to_f32() * 0.16; app.dirty_render = true }
+        .OrbitPitch { dir } => {
+            let np = app.cam.pitch_rad + dir.to_f32() * 0.10
+            app.cam.pitch_rad = if np < 0.06 { 0.06 } else if np > 1.35 { 1.35 } else { np }
+            app.dirty_render = true
+        }
+        .ZoomCam { dir } => {
+            let nd = app.cam.distance * (if dir > 0i8 { 0.85 } else { 1.18 })
+            app.cam.distance = if nd < 1.2 { 1.2 } else if nd > 45.0 { 45.0 } else { nd }
+            app.dirty_render = true
+        }
+
+        // --- BUILDER & STL IMPORTER ---
+        .CycleMaterial { dir } => {
+            let count = app.session.reg.len().to_u32()
+            if count > 0u32 {
+                let cur = app.session.selected_material_id
+                app.session.selected_material_id = if dir > 0i8 {
+                    (cur + 1u32) % count
+                } else if cur == 0u32 {
+                    count - 1u32
+                } else {
+                    cur - 1u32
+                }
+            }
+        }
+        .SpawnBrick => {
+            let y = 2.6 + (app.session.physics.bodies.len() % 5).to_f64() * 0.45
+            let _ = app.session.physics.spawn_body("user_block", app.session.selected_material_id, .Box { half: math.DVec3.new(0.32, 0.18, 0.22) }, math.DVec3.new(0.0, y, 0.0), math.DQuat.IDENTITY, false, app.session.reg)
+            app.last_status_toast = "Spawned block with selected material"
+            app.dirty_render = true
+        }
+        .SpawnC4 => {
+            let _ = app.session.physics.spawn_body("user_c4", crucible_materials.MAT_C4_RDX, .Box { half: math.DVec3.new(0.10, 0.05, 0.06) }, math.DVec3.new(0.4, 1.5, 0.0), math.DQuat.IDENTITY, false, app.session.reg)
+            app.last_status_toast = "Spawned C4 RDX charge"
+            app.dirty_render = true
+        }
+        .ImportProceduralStl => {
+            let stl_bytes = crucible_stl.make_ibeam_stl_bytes(1.6, 0.32, 0.20, 0.03, 0.02)
+            let res = app.session.import_stl_bytes("imported_stl", stl_bytes.view_of(), app.session.selected_material_id, math.DVec3.new(0.0, 2.2, 0.8), 1.0)
+            app.last_status_toast = if res is .Ok(_) { "Ingested STL with exact inertia & 3D cell grid" } else { "STL import failed" }
+            app.dirty_render = true
+        }
+        .AddPcbTrace => {
+            if app.session.circuits.boards.len() > 0 {
+                let n_tr = app.session.circuits.boards[0].traces.len().to_f64()
+                let y = 38.0 + (n_tr * 8.0) % 45.0
+                let _ = app.session.circuits.boards[0].add_trace(1u32, 2u32, .Top, 22.0, y, 118.0, y, 0.8, 1.0)
+                app.last_status_toast = "Routed new Top-layer copper trace on PCB"
+            }
+        }
+
+        // --- DRONE FLIGHT CONTROLLER & ORDNANCE ---
+        .ToggleArm => {
+            app.session.rc.armed = !app.session.rc.armed
+            app.last_status_toast = if app.session.rc.armed { "FLIGHT CONTROLLER ARMED" } else { "Flight Controller Disarmed" }
+        }
+        .ToggleLuaFirmware => {
+            if app.session.has_fc {
+                app.session.fc.use_lua_firmware = !app.session.fc.use_lua_firmware
+                app.last_status_toast = if app.session.fc.use_lua_firmware { "Switched MCU -> Sandboxed Lua 5.1 Firmware" } else { "Switched MCU -> Built-in Cascaded PID" }
+            }
+        }
+        .AdjustTargetAlt { delta } => {
+            let next = app.session.rc.target_altitude_m + delta.to_f64() * 0.5
+            app.session.rc.target_altitude_m = if next < 0.3 { 0.3 } else if next > 12.0 { 12.0 } else { next }
+        }
+        .TriggerDetonate => {
+            app.session.rc.armed = true
+            app.session.rc.detonate_trigger = true
+            app.last_status_toast = "FIRING ELECTRIC BLASTING CAP!"
+            app.dirty_render = true
+        }
+        .Quit => { cmds.quit() }
+    }
+    cmds
+}
+
+priv fn pill_btn(mut v: ui.View<Msg>, key: str, label: str, active: bool, danger: bool, move msg: Msg) {
+    let bg = if danger {
+        ui.Color.srgb(190u8, 34u8, 62u8, 1.0)
+    } else if active {
+        ui.Color.srgb(24u8, 130u8, 198u8, 1.0)
+    } else {
+        ui.Color.srgb(28u8, 36u8, 49u8, 1.0)
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        color: .Some(ui.Color.srgb(236u8, 242u8, 250u8, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(7.0, 4.0)
+        font: ui.Font { scale: 0.72, face: ui.FACE_USER }
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+/// Paints the Integrated 2D Multi-Layer PCB Layout Editor + Real-Time Oscilloscope on `ui.canvas`.
+priv fn draw_pcb_and_osc_canvas(app: CrucibleApp, mut c: ui.canvas.Ctx) {
+    let board_x: f32 = 12.0
+    let board_y: f32 = 8.0
+    let board_w: f32 = 430.0
+    let board_h: f32 = 108.0
+
+    // PCB FR-4 outline & grid lines
+    let grid_st = ui.canvas.StrokeStyle.plain(ui.Color.srgb(24u8, 72u8, 46u8, 0.75))
+    for gx in 0..15u64 {
+        let x = board_x + gx.to_f32() * (board_w / 14.0)
+        c.line(ui.canvas.Pt.new(x, board_y), ui.canvas.Pt.new(x, board_y + board_h), grid_st)
+    }
+    for gy in 0..6u64 {
+        let y = board_y + gy.to_f32() * (board_h / 5.0)
+        c.line(ui.canvas.Pt.new(board_x, y), ui.canvas.Pt.new(board_x + board_w, y), grid_st)
+    }
+
+    // Border around PCB
+    let border = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(60u8, 200u8, 120u8, 1.0), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(board_x, board_y), ui.canvas.Pt.new(board_x + board_w, board_y), border)
+    c.line(ui.canvas.Pt.new(board_x + board_w, board_y), ui.canvas.Pt.new(board_x + board_w, board_y + board_h), border)
+    c.line(ui.canvas.Pt.new(board_x + board_w, board_y + board_h), ui.canvas.Pt.new(board_x, board_y + board_h), border)
+    c.line(ui.canvas.Pt.new(board_x, board_y + board_h), ui.canvas.Pt.new(board_x, board_y), border)
+
+    // Render routed Top & Bottom copper traces with thermal/current heat coloration
+    if app.session.circuits.boards.len() > 0 {
+        let b = app.session.circuits.boards[0]
+        let sx = board_w / b.width_mm.to_f32()
+        let sy = board_h / b.height_mm.to_f32()
+        for ti in 0..b.traces.len() {
+            let tr = b.traces[ti]
+            let p0 = ui.canvas.Pt.new(board_x + tr.x0_mm.to_f32() * sx, board_y + tr.y0_mm.to_f32() * sy)
+            let p1 = ui.canvas.Pt.new(board_x + tr.x1_mm.to_f32() * sx, board_y + tr.y1_mm.to_f32() * sy)
+            let ink = if tr.fused {
+                ui.Color.srgb(90u8, 90u8, 95u8, 0.7)
+            } else if tr.temp_k > 420.0 {
+                ui.Color.srgb(255u8, 70u8, 40u8, 1.0)
+            } else if tr.layer is crucible_electronics.CopperLayer.Bottom {
+                ui.Color.srgb(56u8, 178u8, 245u8, 0.95)
+            } else {
+                ui.Color.srgb(245u8, 168u8, 62u8, 1.0)
+            }
+            let w_px = std.f32.max(2.0, std.f32.min(8.0, tr.width_mm.to_f32() * 1.4))
+            c.line(p0, p1, ui.canvas.StrokeStyle { width: w_px, ink, caps: ui.CAP_ROUND })
+        }
+        // Plated vias
+        for vi in 0..b.vias.len() {
+            let via = b.vias[vi]
+            let vc = ui.canvas.Pt.new(board_x + via.x_mm.to_f32() * sx, board_y + via.y_mm.to_f32() * sy)
+            c.arc(vc, 5.0, 0.0, 6.283, ui.canvas.StrokeStyle { width: 2.2, ink: ui.Color.srgb(245u8, 220u8, 110u8, 1.0), caps: ui.CAP_ROUND })
+        }
+        // Component footprints (gold pads)
+        let pad_st = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(225u8, 232u8, 242u8, 0.9) }
+        for fi in 0..b.footprints.len() {
+            let fp = b.footprints[fi]
+            let fx = board_x + (fp.x_mm - fp.w_mm * 0.5).to_f32() * sx
+            let fy = board_y + (fp.y_mm - fp.h_mm * 0.5).to_f32() * sy
+            let fw = std.f32.max(10.0, fp.w_mm.to_f32() * sx)
+            let fh = std.f32.max(8.0, fp.h_mm.to_f32() * sy)
+            c.line(ui.canvas.Pt.new(fx, fy), ui.canvas.Pt.new(fx + fw, fy), pad_st)
+            c.line(ui.canvas.Pt.new(fx + fw, fy), ui.canvas.Pt.new(fx + fw, fy + fh), pad_st)
+            c.line(ui.canvas.Pt.new(fx + fw, fy + fh), ui.canvas.Pt.new(fx, fy + fh), pad_st)
+            c.line(ui.canvas.Pt.new(fx, fy + fh), ui.canvas.Pt.new(fx, fy), pad_st)
+        }
+    }
+
+    // Real-time Oscilloscope Waveform Plot on the right side of the canvas!
+    let ox: f32 = 464.0
+    let oy: f32 = 8.0
+    let ow: f32 = 436.0
+    let oh: f32 = 108.0
+    let osc_box = ui.canvas.StrokeStyle.plain(ui.Color.srgb(48u8, 66u8, 92u8, 0.9))
+    c.line(ui.canvas.Pt.new(ox, oy), ui.canvas.Pt.new(ox + ow, oy), osc_box)
+    c.line(ui.canvas.Pt.new(ox, oy + oh), ui.canvas.Pt.new(ox + ow, oy + oh), osc_box)
+    c.line(ui.canvas.Pt.new(ox, oy + oh * 0.5), ui.canvas.Pt.new(ox + ow, oy + oh * 0.5), ui.canvas.StrokeStyle.plain(ui.Color.srgb(35u8, 48u8, 66u8, 0.8)))
+
+    let hist = app.session.circuits.osc_history_v
+    if hist.len() >= 2 {
+        let trace_st = ui.canvas.StrokeStyle { width: 2.2, ink: ui.Color.srgb(56u8, 224u8, 178u8, 1.0), caps: ui.CAP_ROUND }
+        for k in 1..hist.len() {
+            let x0 = ox + ((k - 1).to_f32() / 63.0) * ow
+            let x1 = ox + (k.to_f32() / 63.0) * ow
+            let v0 = std.f32.max(0.0, std.f32.min(28.0, hist[k - 1]))
+            let v1 = std.f32.max(0.0, std.f32.min(28.0, hist[k]))
+            let y0 = oy + oh - 8.0 - (v0 / 28.0) * (oh - 16.0)
+            let y1 = oy + oh - 8.0 - (v1 / 28.0) * (oh - 16.0)
+            c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), trace_st)
+        }
+    }
+}
+
+/// Top-level native `pkg/ui` frame declaration for Crucible.
+pub fn draw_app(app: CrucibleApp, mut v: ui.View<Msg>) {
+    let bg_root = v.style(ui.Style { bg: .Some(ui.Color.srgb(12u8, 16u8, 22u8, 1.0)) })
+    let bg_bar = v.style(ui.Style { bg: .Some(ui.Color.srgb(18u8, 24u8, 34u8, 1.0)), pad: ui.Insets.xy(10.0, 6.0) })
+    let bg_sub = v.style(ui.Style { bg: .Some(ui.Color.srgb(15u8, 20u8, 29u8, 1.0)), pad: ui.Insets.xy(10.0, 5.0) })
+    let bg_panel = v.style(ui.Style { bg: .Some(ui.Color.srgb(17u8, 23u8, 33u8, 1.0)), pad: ui.Insets.all(10.0), radius: 8.0 })
+    let txt_title = v.style(ui.Style { color: .Some(ui.Color.srgb(56u8, 189u8, 248u8, 1.0)), font: ui.Font { scale: 0.98, face: ui.FACE_USER } })
+    let txt_hdr = v.style(ui.Style { color: .Some(ui.Color.srgb(236u8, 242u8, 250u8, 1.0)), font: ui.Font { scale: 0.90, face: ui.FACE_USER } })
+    let txt_sub = v.style(ui.Style { color: .Some(ui.Color.srgb(152u8, 168u8, 192u8, 1.0)), font: ui.Font { scale: 0.76, face: ui.FACE_USER } })
+    let txt_ok = v.style(ui.Style { color: .Some(ui.Color.srgb(52u8, 211u8, 153u8, 1.0)), font: ui.Font { scale: 0.78, face: ui.FACE_USER } })
+    let txt_warn = v.style(ui.Style { color: .Some(ui.Color.srgb(251u8, 191u8, 36u8, 1.0)), font: ui.Font { scale: 0.78, face: ui.FACE_USER } })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_root }) { v =>
+        // Global hotkeys
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+        v.key(ui.KeyIn.Char { ch: 32u32 }, ui.Mods {}, .TogglePlay)
+        v.key(ui.KeyIn.Char { ch: 97u32 }, ui.Mods {}, .OrbitYaw { dir: -1i8 })
+        v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods {}, .OrbitYaw { dir: 1i8 })
+        v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods {}, .OrbitPitch { dir: 1i8 })
+        v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods {}, .OrbitPitch { dir: -1i8 })
+        v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods {}, .TriggerDetonate)
+
+        // 1. TOP COMMAND RIBBON (Brand + 7 Branded Proving Ground Divisions + PCB / Live Settings)
+        v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: bg_bar }) { v =>
+            v.text("brand", "CRUCIBLE", txt_title)
+            let modes = crucible_modes.all_modes()
+            for mi in 0..7u64 {
+                let m = modes[mi]
+                pill_btn(mut v, "m_${mi}", m.title(), app.session.mode == m, false, .SelectMode { idx: mi.to_u8() })
+            }
+            v.rect("sp_top", ui.Box { w: .Fill })
+            pill_btn(mut v, "btn_pcb", "2D PCB", app.show_pcb_editor, false, .TogglePcbEditor)
+            pill_btn(mut v, "btn_cfg", "Settings", app.show_settings, false, .ToggleSettings)
+        }
+
+        // 2. TRANSPORT + DIAGNOSTIC OVERLAY BAR (Zero-Restart Live Switching)
+        v.row("subbar", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: bg_sub }) { v =>
+            pill_btn(mut v, "play", if app.session.paused { "Play" } else { "Pause" }, !app.session.paused, false, .TogglePlay)
+            pill_btn(mut v, "step", "Step", false, false, .StepOnce)
+            pill_btn(mut v, "rst", "Reset", false, false, .ResetMode)
+            pill_btn(mut v, "ts0", "0.001x", app.session.time_scale < 0.01, false, .SetTimeScale { idx: 0u8 })
+            pill_btn(mut v, "ts1", "0.1x", app.session.time_scale >= 0.01 && app.session.time_scale < 0.5, false, .SetTimeScale { idx: 1u8 })
+            pill_btn(mut v, "ts2", "1.0x", app.session.time_scale >= 0.5 && app.session.time_scale < 1.5, false, .SetTimeScale { idx: 2u8 })
+
+            v.text("ov_lbl", "Overlay:", txt_sub)
+            for oi in 0..7u64 {
+                let om = overlay_by_idx(oi.to_u8())
+                pill_btn(mut v, "ov_${oi}", om.label(), app.gfx.overlay_mode == om, false, .SelectOverlay { idx: oi.to_u8() })
+            }
+            v.rect("sp_cam", ui.Box { w: .Fill })
+            pill_btn(mut v, "c_l", "<", false, false, .OrbitYaw { dir: -1i8 })
+            pill_btn(mut v, "c_r", ">", false, false, .OrbitYaw { dir: 1i8 })
+            pill_btn(mut v, "c_zi", "+", false, false, .ZoomCam { dir: 1i8 })
+            pill_btn(mut v, "c_zo", "-", false, false, .ZoomCam { dir: -1i8 })
+        }
+
+        // 3. MAIN WORKSPACE: HD 3D PBR VIEWPORT (+ 2D PCB CANVAS) + RIGHT DOCK
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.all(8.0) }) }) { v =>
+            // Left/Center Column: 3D HD PBR Viewport + optional 2D Multi-Layer PCB Editor
+            v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { v =>
+                let vp_h_pt = if app.show_pcb_editor { 416.0 } else { 574.0 }
+                v.image("viewport3d", ui.Size { w: 938.0, h: vp_h_pt }, app.viewport_img)
+
+                if app.show_pcb_editor {
+                    v.col("pcb_box", ui.Box { w: .Fill, h: .Fixed { pt: 152.0 }, style: bg_panel }) { v =>
+                        v.row("pcb_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { v =>
+                            v.text("pcb_t", "2D Multi-Layer PCB Layout (Top: Copper | Bot: Cyan)   &   Live MNA Oscilloscope (0-28V)", txt_hdr)
+                            v.rect("sp_p", ui.Box { w: .Fill })
+                            pill_btn(mut v, "add_tr", "+ Route Trace", false, false, .AddPcbTrace)
+                        }
+                        v.canvas("pcb_canvas", ui.Size { w: 916.0, h: 138.0 }) { mut c, _ =>
+                            draw_pcb_and_osc_canvas(app, mut c)
+                        }
+                    }
+                }
+
+                // Bottom Contract & Telemetry Bar
+                v.row("status", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: bg_bar }) { v =>
+                    let badge_st = if app.session.challenge.completed { txt_ok } else { txt_warn }
+                    v.text("ch_t", "${app.session.challenge.title} (${app.session.challenge.progress_pct.to_i64()}%)", badge_st)
+                    v.text("ch_s", app.session.challenge.status_line, txt_sub)
+                    v.rect("sp_st", ui.Box { w: .Fill })
+                    v.text("toast", app.last_status_toast, txt_sub)
+                }
+            }
+
+            // Right Dock: Zero-Restart Live Settings Drawer OR Mode-Adaptive Inspector & Builder
+            v.col("dock", ui.Box { w: .Fixed { pt: 314.0 }, h: .Fill, gap: 8.0, style: bg_panel }) { v =>
+                if app.show_settings {
+                    v.text("cfg_h", "Live Settings (Zero Restart)", txt_title)
+                    v.row("cfg_tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { v =>
+                        pill_btn(mut v, "tg", "Graphics", app.settings_tab == .Graphics, false, .SelectSettingsTab { tab: .Graphics })
+                        pill_btn(mut v, "tp", "Physics", app.settings_tab == .Physics, false, .SelectSettingsTab { tab: .Physics })
+                        pill_btn(mut v, "tc", "Controls", app.settings_tab == .Controls, false, .SelectSettingsTab { tab: .Controls })
+                    }
+                    if app.settings_tab == .Graphics {
+                        v.text("g_sub", "All changes apply immediately on next GPU frame:", txt_ok)
+                        pill_btn(mut v, "rs", "Render Scale: ${(app.gfx.render_scale * 100.0).to_i64()}%", false, false, .CycleRenderScale)
+                        pill_btn(mut v, "pd", "Procedural HD Detail: ${app.gfx.procedural_detail} Octaves", false, false, .CycleProceduralDetail)
+                        pill_btn(mut v, "sr", "Shadow Map: ${app.gfx.shadow_res} x ${app.gfx.shadow_res}", false, false, .CycleShadowRes)
+                        pill_btn(mut v, "ms", "MSAA Anti-Aliasing: ${app.gfx.msaa_samples}x", app.gfx.msaa_samples > 1u32, false, .ToggleMsaa)
+                        pill_btn(mut v, "ao", if app.gfx.ssao_enabled { "Contact SSAO: ON" } else { "Contact SSAO: OFF" }, app.gfx.ssao_enabled, false, .ToggleSsao)
+                        pill_btn(mut v, "bl", if app.gfx.bloom_enabled { "HDR ACES Bloom: ON" } else { "HDR ACES Bloom: OFF" }, app.gfx.bloom_enabled, false, .ToggleBloom)
+                        v.row("exp_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { v =>
+                            v.text("exp_l", "Exposure: ${(app.gfx.exposure * 100.0).to_i64()}%", txt_sub)
+                            pill_btn(mut v, "ex_m", "-", false, false, .AdjustExposure { delta: -1i8 })
+                            pill_btn(mut v, "ex_p", "+", false, false, .AdjustExposure { delta: 1i8 })
+                        }
+                        v.row("ovb_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { v =>
+                            v.text("ovb_l", "Overlay Blend: ${(app.gfx.overlay_blend * 100.0).to_i64()}%", txt_sub)
+                            pill_btn(mut v, "ob_m", "-", false, false, .AdjustOverlayBlend { delta: -1i8 })
+                            pill_btn(mut v, "ob_p", "+", false, false, .AdjustOverlayBlend { delta: 1i8 })
+                        }
+                        v.text("g_disk", "Disk Texture Footprint: 0 KB (100% Mathematical WGSL)", txt_sub)
+                    } else if app.settings_tab == .Physics {
+                        pill_btn(mut v, "gr", "Gravity: ${app.session.gravity_preset.label()}", false, false, .CycleGravity)
+                        pill_btn(mut v, "db", "Max Active Debris: ${app.session.physics.config.max_debris}", false, false, .CycleDebrisCap)
+                        v.row("wnd_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { v =>
+                            v.text("wnd_l", "Wind X: ${app.session.aero.wind.base_wind.x.to_i64()} m/s", txt_sub)
+                            pill_btn(mut v, "w_m", "-", false, false, .AdjustWind { delta: -1i8 })
+                            pill_btn(mut v, "w_p", "+", false, false, .AdjustWind { delta: 1i8 })
+                        }
+                        v.text("p_sub", "Physics Substeps: ${app.session.physics.config.substeps} | MNA Ticks: ${app.session.circuit_tick_substeps}", txt_sub)
+                    } else {
+                        v.row("fov_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { v =>
+                            v.text("fov_l", "Camera FOV: ${app.cam.fov_deg.to_i64()} deg", txt_sub)
+                            pill_btn(mut v, "fv_m", "-", false, false, .AdjustFov { delta: -1i8 })
+                            pill_btn(mut v, "fv_p", "+", false, false, .AdjustFov { delta: 1i8 })
+                        }
+                        pill_btn(mut v, "un", if app.use_imperial { "Units: Imperial" } else { "Units: SI Metric" }, false, false, .CycleUnits)
+                        v.text("kb1", "A/D/W/S: Orbit Camera", txt_sub)
+                        v.text("kb2", "Space: Play / Pause", txt_sub)
+                        v.text("kb3", "F: Fire Armed Blasting Cap", txt_sub)
+                        v.text("kb4", "Esc: Quit", txt_sub)
+                    }
+                } else {
+                    // Mode-Adaptive Engineering Inspector & Builder
+                    v.text("m_hdr", app.session.mode.title(), txt_title)
+                    v.text("m_tag", app.session.mode.tagline(), txt_sub)
+
+                    // Material Catalog Selector (64+ SI materials)
+                    let mat_idx = app.session.selected_material_id.to_u64()
+                    let mat_name = if mat_idx < app.session.reg.items.len() { app.session.reg.items[mat_idx].name } else { "Steel" }
+                    v.text("mat_h", "Material Library (${app.session.reg.len()} SI Materials)", txt_hdr)
+                    v.row("mat_sel", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { v =>
+                        pill_btn(mut v, "m_prev", "<", false, false, .CycleMaterial { dir: -1i8 })
+                        v.text("m_cur", mat_name, txt_ok)
+                        pill_btn(mut v, "m_next", ">", false, false, .CycleMaterial { dir: 1i8 })
+                    }
+                    if app.session.reg.get_props(app.session.selected_material_id) is .Some(mp) {
+                        v.text("mp1", "Density: ${mp.density.to_i64()} kg/m^3 | E: ${(mp.youngs_modulus / 1.0e9).to_i64()} GPa", txt_sub)
+                        v.text("mp2", "k_th: ${mp.thermal_conductivity.to_i64()} W/mK | Melt: ${mp.melting_point_k.to_i64()} K", txt_sub)
+                        v.text("mp3", "Tensile: ${(mp.ultimate_tensile / 1.0e6).to_i64()} MPa | Comp: ${(mp.ultimate_compressive / 1.0e6).to_i64()} MPa", txt_sub)
+                    }
+
+                    // Builder & STL Ingestion
+                    v.text("bld_h", "Build & STL Multi-Physics Import", txt_hdr)
+                    v.row("bld_r1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { v =>
+                        pill_btn(mut v, "sp_b", "+ Block", false, false, .SpawnBrick)
+                        pill_btn(mut v, "sp_c4", "+ C4 Charge", false, true, .SpawnC4)
+                    }
+                    pill_btn(mut v, "imp_stl", "+ Import STL Part (Exact Inertia + 3D Cells)", false, false, .ImportProceduralStl)
+
+                    // Drone Flight Controller & Electric Detonator Panel
+                    if app.session.has_fc {
+                        v.text("fc_h", "Drone Flight Controller & Ordnance", txt_hdr)
+                        v.row("fc_r1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { v =>
+                            pill_btn(mut v, "arm", if app.session.rc.armed { "ARMED" } else { "DISARMED" }, app.session.rc.armed, false, .ToggleArm)
+                            pill_btn(mut v, "lua", if app.session.fc.use_lua_firmware { "MCU: Lua 5.1" } else { "MCU: PID" }, app.session.fc.use_lua_firmware, false, .ToggleLuaFirmware)
+                        }
+                        v.row("fc_r2", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { v =>
+                            v.text("alt_l", "Target Alt: ${(app.session.rc.target_altitude_m * 100.0).to_i64()} cm", txt_sub)
+                            pill_btn(mut v, "al_m", "-", false, false, .AdjustTargetAlt { delta: -1i8 })
+                            pill_btn(mut v, "al_p", "+", false, false, .AdjustTargetAlt { delta: 1i8 })
+                        }
+                        if app.session.payload_body_id >= 0i32 {
+                            pill_btn(mut v, "det_btn", "FIRE ELECTRIC BLASTING CAP (DETONATE C4)", false, true, .TriggerDetonate)
+                        }
+                    }
+
+                    // Live Multi-Physics Telemetry Readout
+                    v.text("tel_h", "Live Simulation Telemetry", txt_hdr)
+                    v.text("tel1", "Sim Time: ${(app.session.physics.sim_time_s * 1000.0).to_i64()} ms | Step: ${app.session.step_count}", txt_sub)
+                    v.text("tel2", "Bodies: ${app.session.physics.bodies.len()} | Joints: ${app.session.physics.joints.len()} | Fractures: ${app.session.physics.total_fractures}", txt_sub)
+                    v.text("tel3", "Circuit Power: ${app.session.circuits.total_power_w.to_i64()} W | Detonations: ${app.session.aero.total_detonations}", txt_sub)
+                    v.text("tel4", "Particles: ${app.session.aero.particles.len()} | Debris: ${app.session.physics.active_debris_count}/${app.session.physics.config.max_debris}", txt_sub)
+                }
+            }
+        }
+    }
+}

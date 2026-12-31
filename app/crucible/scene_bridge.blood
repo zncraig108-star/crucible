@@ -1,0 +1,153 @@
+/// Bridges CrucibleSession multi-physics state into the wgpu-native HD PBR 3D renderer.
+namespace crucible
+
+/// Computes ideal default camera framing for each of the 7 branded modes.
+pub fn default_camera_for_mode(mode: crucible_modes.GameMode) -> crucible_render.OrbitCamera {
+    match mode {
+        .OpenCrucible => crucible_render.OrbitCamera {
+            target: math.Vec3.new(0.2, 1.0, 0.2)
+            distance: 7.4
+            yaw_rad: 0.42
+            pitch_rad: 0.32
+            fov_deg: 46.0
+            near_m: 0.05
+            far_m: 220.0
+        }
+        .CircuitFoundry => crucible_render.OrbitCamera {
+            target: math.Vec3.new(0.0, 0.30, 0.0)
+            distance: 2.95
+            yaw_rad: 0.38
+            pitch_rad: 0.62
+            fov_deg: 44.0
+            near_m: 0.03
+            far_m: 120.0
+        }
+        .SpanWorks => crucible_render.OrbitCamera {
+            target: math.Vec3.new(0.0, 3.2, 0.0)
+            distance: 15.8
+            yaw_rad: 0.46
+            pitch_rad: 0.26
+            fov_deg: 48.0
+            near_m: 0.1
+            far_m: 260.0
+        }
+        .CitadelSiege => crucible_render.OrbitCamera {
+            target: math.Vec3.new(0.8, 1.8, 0.0)
+            distance: 12.6
+            yaw_rad: 0.56
+            pitch_rad: 0.28
+            fov_deg: 48.0
+            near_m: 0.1
+            far_m: 260.0
+        }
+        .AeroLab => crucible_render.OrbitCamera {
+            target: math.Vec3.new(0.0, 1.2, -0.3)
+            distance: 4.6
+            yaw_rad: 0.52
+            pitch_rad: 0.30
+            fov_deg: 48.0
+            near_m: 0.04
+            far_m: 200.0
+        }
+        .BlastRange => crucible_render.OrbitCamera {
+            target: math.Vec3.new(1.35, 1.05, 0.0)
+            distance: 6.2
+            yaw_rad: 0.72
+            pitch_rad: 0.30
+            fov_deg: 48.0
+            near_m: 0.04
+            far_m: 200.0
+        }
+        .MaterialsBench => crucible_render.OrbitCamera {
+            target: math.Vec3.new(0.0, 0.55, 0.0)
+            distance: 5.8
+            yaw_rad: 0.30
+            pitch_rad: 0.36
+            fov_deg: 45.0
+            near_m: 0.04
+            far_m: 180.0
+        }
+    }
+}
+
+/// Renders the current `CrucibleSession` frame via `Renderer3D` into `out_bgra`,
+/// uploading any newly imported STL meshes on demand.
+pub fn render_session_frame(
+    mut ren: crucible_render.Renderer3D,
+    session: crucible_modes.CrucibleSession,
+    cam: crucible_render.OrbitCamera,
+    gfx: crucible_render.GraphicsSettings,
+    vp_w: u32,
+    vp_h: u32,
+    mut out_bgra: [u8]
+) -> bool needs { crucible_render.R3dNative } {
+    // Lazily upload any STL meshes present in the physics world
+    for si in 0..session.physics.stl_parts.len() {
+        let su = si.to_u32()
+        if su >= ren.uploaded_stl_count {
+            let _ = ren.upload_stl(su, session.physics.stl_parts[si].mesh)
+        }
+    }
+
+    let insts: Vec<crucible_render.R3dInstance> = []
+    let slots: Vec<u32> = []
+
+    // 1. Proving-ground architectural floor apron
+    insts.push(crucible_render.make_ground_instance(session.physics.config.ground_y.to_f32()))
+    slots.push(crucible_render.MESH_GROUND)
+
+    // 2. All alive rigid bodies (primitives & imported STL parts)
+    for i in 0..session.physics.bodies.len() {
+        let b = session.physics.bodies[i]
+        if !b.alive { continue }
+        let .Some(mat) = session.reg.get_props(b.material_id) else { continue }
+        let (slot, scale) = match b.shape {
+            .Box { half } => (crucible_render.MESH_BOX, half.to_f32())
+            .Sphere { radius } => (crucible_render.MESH_SPHERE, math.Vec3.splat(radius.to_f32()))
+            .Cylinder { radius, half_height } => (crucible_render.MESH_CYLINDER, math.Vec3.new(radius.to_f32(), half_height.to_f32(), radius.to_f32()))
+            .StlMesh { stl_index, .. } => (crucible_render.MESH_STL_BASE + stl_index, math.Vec3.splat(1.0))
+        }
+        insts.push(crucible_render.make_body_instance(
+            b.pos, b.rot, scale, mat,
+            b.temp_k, b.voltage_v, b.current_a, b.stress_ratio, b.signed_stress_pa, b.melt_fraction
+        ))
+        slots.push(slot)
+    }
+
+    // 3. Spinning BEM propeller blur disks for drones
+    if session.reg.get_props(crucible_materials.MAT_NYLON_6) is .Some(prop_mat) {
+        for ri in 0..session.aero.rotors.len() {
+            let r = session.aero.rotors[ri]
+            let bi = r.body_id.to_u64()
+            if bi >= session.physics.bodies.len() || !session.physics.bodies[bi].alive { continue }
+            let b = session.physics.bodies[bi]
+            let wpos = b.pos.add(b.rot.mul_vec3(r.local_pos))
+            let rad = r.radius_m.to_f32()
+            insts.push(crucible_render.make_body_instance(
+                wpos, b.rot, math.Vec3.new(rad, 0.004, rad), prop_mat,
+                b.temp_k, 12.0, (r.rpm / 1000.0), 0.1, 0.0, 0.0
+            ))
+            slots.push(crucible_render.MESH_CYLINDER)
+        }
+    }
+
+    // 4. Emissive HDR fireballs, smoke plumes, sparks & expanding Mach shockwave rings
+    let parts: Vec<crucible_render.R3dParticle> = Vec.with_capacity<crucible_render.R3dParticle>(session.aero.particles.len())
+    for pi in 0..session.aero.particles.len() {
+        let p = session.aero.particles[pi]
+        let frac = p.age_s / std.f32.max(p.max_age_s, 0.01)
+        parts.push(crucible_render.R3dParticle {
+            px: p.pos.x.to_f32()
+            py: p.pos.y.to_f32()
+            pz: p.pos.z.to_f32()
+            size_m: p.size_m
+            kind_f32: p.kind.to_f32()
+            age_frac: frac
+            temp_k: p.temp_k
+            pad: 0.0
+        })
+    }
+
+    let cfg = crucible_render.build_frame_config(cam, gfx, vp_w, vp_h, session.physics.sim_time_s.to_f32())
+    ren.render_frame(cfg, insts.view_of(), slots.view_of(), parts.view_of(), mut out_bgra)
+}

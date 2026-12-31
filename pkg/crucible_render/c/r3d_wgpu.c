@@ -350,7 +350,7 @@ static void ensure_out_target(R3dCtx *ctx, uint32_t w, uint32_t h) {
     td.size.width = w;
     td.size.height = h;
     td.size.depthOrArrayLayers = 1;
-    td.format = WGPUTextureFormat_BGRA8Unorm;
+    td.format = WGPUTextureFormat_RGBA8Unorm;
     td.mipLevelCount = 1;
     td.sampleCount = 1;
     ctx->out_tex = wgpuDeviceCreateTexture(ctx->device, &td);
@@ -506,7 +506,7 @@ uint64_t crucible_r3d_create(void) {
         ctx->post_pl = wgpuDeviceCreatePipelineLayout(ctx->device, &ppl);
 
         WGPUColorTargetState out_ct = WGPU_COLOR_TARGET_STATE_INIT;
-        out_ct.format = WGPUTextureFormat_BGRA8Unorm;
+        out_ct.format = WGPUTextureFormat_RGBA8Unorm;
         out_ct.writeMask = WGPUColorWriteMask_All;
 
         WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
