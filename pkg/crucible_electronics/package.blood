@@ -1,0 +1,14 @@
+Package {
+    name: "crucible_electronics"
+    caps: []
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "lua", source: .Blood }
+        Dep { name: "crucible_materials" }
+        Dep { name: "crucible_physics" }
+        Dep { name: "crucible_thermo" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

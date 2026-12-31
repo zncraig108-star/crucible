@@ -1,0 +1,11 @@
+Package {
+    name: "crucible_stl"
+    caps: []
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "crucible_materials" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

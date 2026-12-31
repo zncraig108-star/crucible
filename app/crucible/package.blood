@@ -1,0 +1,16 @@
+Package {
+    name: "crucible"
+    entry: "crucible.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "crucible_materials" }
+        Dep { name: "crucible_stl" }
+        Dep { name: "crucible_physics" }
+        Dep { name: "crucible_thermo" }
+        Dep { name: "crucible_electronics" }
+        Dep { name: "crucible_aero_blast" }
+        Dep { name: "crucible_render" }
+        Dep { name: "crucible_modes" }
+    ]
+}

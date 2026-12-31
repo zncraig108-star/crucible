@@ -1,0 +1,14 @@
+Package {
+    name: "crucible_modes"
+    caps: []
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "crucible_materials" }
+        Dep { name: "crucible_stl" }
+        Dep { name: "crucible_physics" }
+        Dep { name: "crucible_thermo" }
+        Dep { name: "crucible_electronics" }
+        Dep { name: "crucible_aero_blast" }
+    ]
+}

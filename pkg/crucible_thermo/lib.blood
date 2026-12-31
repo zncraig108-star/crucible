@@ -1,0 +1,9 @@
+namespace crucible_thermo
+
+pub fn greet() -> str {
+    "hello from crucible_thermo\n"
+}
+
+test "greets" {
+    assert greet() == "hello from crucible_thermo\n"
+}
