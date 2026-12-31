@@ -1,0 +1,143 @@
+/// Portable JSON serialization and validation for user-defined custom materials.
+namespace crucible_materials
+
+@derive(std.Json)
+pub struct CustomMaterialDef {
+    pub slug: str
+    pub name: str
+    pub category: str = "metal"
+    pub failure_mode: str = "ductile"
+    pub surface_kind: str = "metal_brushed"
+    pub density: f64 = 7850.0
+    pub youngs_modulus: f64 = 200.0e9
+    pub poisson_ratio: f64 = 0.29
+    pub yield_tensile: f64 = 250.0e6
+    pub ultimate_tensile: f64 = 400.0e6
+    pub ultimate_compressive: f64 = 420.0e6
+    pub shear_strength: f64 = 240.0e6
+    pub fracture_toughness: f64 = 50.0
+    pub static_friction: f64 = 0.65
+    pub dynamic_friction: f64 = 0.50
+    pub restitution: f64 = 0.25
+    pub thermal_conductivity: f64 = 45.0
+    pub specific_heat: f64 = 480.0
+    pub softening_point_k: f64 = 773.0
+    pub melting_point_k: f64 = 1750.0
+    pub latent_heat: f64 = 240000.0
+    pub ignition_temp_k: f64 = 0.0
+    pub burn_energy: f64 = 0.0
+    pub emissivity: f64 = 0.35
+    pub resistivity_20c: f64 = 1.5e-7
+    pub temp_coeff_alpha: f64 = 0.004
+    pub dielectric_strength: f64 = 0.0
+    pub relative_permittivity: f64 = 1.0
+    pub detonation_velocity: f64 = 0.0
+    pub detonation_energy: f64 = 0.0
+    pub cj_pressure: f64 = 0.0
+    pub impact_sensitivity_j: f64 = 0.0
+    pub is_high_explosive: bool = false
+    pub albedo_r: f64 = 0.6
+    pub albedo_g: f64 = 0.6
+    pub albedo_b: f64 = 0.6
+    pub metallic: f64 = 0.8
+    pub roughness: f64 = 0.35
+    pub clearcoat: f64 = 0.0
+    pub anisotropy: f64 = 0.3
+    pub pattern_scale_m: f64 = 0.1
+}
+
+priv fn parse_category(s: str) -> MaterialCategory {
+    if s == "masonry" || s == "ceramic" { .MasonryCeramic }
+    else if s == "composite" || s == "polymer" { .CompositePolymer }
+    else if s == "wood" || s == "organic" { .WoodOrganic }
+    else if s == "fluid" || s == "fuel" { .FluidFuel }
+    else if s == "energetic" || s == "explosive" { .Energetic }
+    else { .Metal }
+}
+
+priv fn parse_failure(s: str) -> FailureMode {
+    if s == "brittle" { .Brittle }
+    else if s == "fibrous" { .Fibrous }
+    else if s == "energetic" { .Energetic }
+    else { .Ductile }
+}
+
+priv fn parse_surface(s: str) -> ProceduralSurfaceKind {
+    if s == "metal_cast" { .MetalCast }
+    else if s == "masonry_brick" { .MasonryBrick }
+    else if s == "stone_granite" { .StoneGranite }
+    else if s == "concrete_aggregate" { .ConcreteAggregate }
+    else if s == "wood_grain" { .WoodGrain }
+    else if s == "carbon_twill" { .CarbonTwill }
+    else if s == "pcb_fr4" { .PcbFr4 }
+    else if s == "copper_trace" { .CopperTrace }
+    else if s == "polymer_matte" { .PolymerMatte }
+    else if s == "glass_clear" { .GlassClear }
+    else if s == "energetic_comp" { .EnergeticComp }
+    else if s == "soil_terrain" { .SoilTerrain }
+    else { .MetalBrushed }
+}
+
+pub fn CustomMaterialDef.to_props(d: CustomMaterialDef) -> MaterialProps {
+    MaterialProps {
+        category: parse_category(d.category)
+        failure_mode: parse_failure(d.failure_mode)
+        surface_kind: parse_surface(d.surface_kind)
+        density: d.density
+        youngs_modulus: d.youngs_modulus
+        poisson_ratio: d.poisson_ratio
+        yield_tensile: d.yield_tensile
+        ultimate_tensile: d.ultimate_tensile
+        ultimate_compressive: d.ultimate_compressive
+        shear_strength: d.shear_strength
+        fracture_toughness: d.fracture_toughness
+        static_friction: d.static_friction
+        dynamic_friction: d.dynamic_friction
+        restitution: d.restitution
+        thermal_conductivity: d.thermal_conductivity
+        specific_heat: d.specific_heat
+        softening_point_k: d.softening_point_k
+        melting_point_k: d.melting_point_k
+        latent_heat: d.latent_heat
+        ignition_temp_k: d.ignition_temp_k
+        burn_energy: d.burn_energy
+        emissivity: d.emissivity
+        resistivity_20c: d.resistivity_20c
+        temp_coeff_alpha: d.temp_coeff_alpha
+        dielectric_strength: d.dielectric_strength
+        relative_permittivity: d.relative_permittivity
+        detonation_velocity: d.detonation_velocity
+        detonation_energy: d.detonation_energy
+        cj_pressure: d.cj_pressure
+        impact_sensitivity_j: d.impact_sensitivity_j
+        is_high_explosive: d.is_high_explosive
+        albedo_r: d.albedo_r.to_f32()
+        albedo_g: d.albedo_g.to_f32()
+        albedo_b: d.albedo_b.to_f32()
+        metallic: d.metallic.to_f32()
+        roughness: d.roughness.to_f32()
+        clearcoat: d.clearcoat.to_f32()
+        anisotropy: d.anisotropy.to_f32()
+        pattern_scale_m: d.pattern_scale_m.to_f32()
+    }
+}
+
+pub fn decode_custom_material(json_text: str) -> Result<CustomMaterialDef, str> {
+    match (try std.json.decode<CustomMaterialDef>(json_text)) {
+        .Ok(def) => .Ok(def)
+        .Err(_) => .Err("invalid custom material JSON")
+    }
+}
+
+pub fn encode_custom_material(def: CustomMaterialDef) -> str {
+    std.json.encode<CustomMaterialDef>(def)
+}
+
+pub fn MaterialRegistry.register_custom_json(mut r: MaterialRegistry, json_text: str) -> Result<u32, str> {
+    let def = match decode_custom_material(json_text) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let props = def.to_props()
+    r.register_custom(def.slug, def.name, props)
+}

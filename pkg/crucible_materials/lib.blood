@@ -1,9 +1,252 @@
+/// Physically accurate multi-physics material specifications and catalog for Crucible.
+/// Pure Blood (`caps: []`), SI units everywhere (kg, m, s, K, Pa, W, Ohm, V, J).
 namespace crucible_materials
 
-pub fn greet() -> str {
-    "hello from crucible_materials\n"
+/// Ambient reference temperature (20 deg C in Kelvin).
+pub const T_REF_K: f64 = 293.15
+
+/// Stefan-Boltzmann constant (W / (m^2 * K^4)).
+pub const STEFAN_BOLTZMANN: f64 = 5.670374419e-8
+
+/// High-level engineering classification for palette filtering and physics defaults.
+@derive(Copy, Eq, Show)
+pub enum MaterialCategory {
+    Metal
+    MasonryCeramic
+    CompositePolymer
+    WoodOrganic
+    FluidFuel
+    Energetic
 }
 
-test "greets" {
-    assert greet() == "hello from crucible_materials\n"
+/// Mechanical failure behavior under stress.
+@derive(Copy, Eq, Show)
+pub enum FailureMode {
+    /// Cracks sharply when tensile or shear stress exceeds ultimate limit (stone, brick, glass, FR-4).
+    Brittle
+    /// Yields plastically above yield strength before rupturing at ultimate strength (steel, Al, Cu).
+    Ductile
+    /// Anisotropic fibrous tearing / splintering (wood, carbon fiber, hemp rope).
+    Fibrous
+    /// Chemical detonation or rapid deflagration when thermally or shock initiated.
+    Energetic
+}
+
+/// Procedural HD surface generator ID passed directly to WGSL shaders (0 bytes of bitmap textures).
+@derive(Copy, Eq, Show)
+pub enum ProceduralSurfaceKind {
+    MetalBrushed
+    MetalCast
+    MasonryBrick
+    StoneGranite
+    ConcreteAggregate
+    WoodGrain
+    CarbonTwill
+    PcbFr4
+    CopperTrace
+    PolymerMatte
+    GlassClear
+    EnergeticComp
+    SoilTerrain
+}
+
+pub fn ProceduralSurfaceKind.to_u32(k: ProceduralSurfaceKind) -> u32 {
+    match k {
+        .MetalBrushed => 0u32
+        .MetalCast => 1u32
+        .MasonryBrick => 2u32
+        .StoneGranite => 3u32
+        .ConcreteAggregate => 4u32
+        .WoodGrain => 5u32
+        .CarbonTwill => 6u32
+        .PcbFr4 => 7u32
+        .CopperTrace => 8u32
+        .PolymerMatte => 9u32
+        .GlassClear => 10u32
+        .EnergeticComp => 11u32
+        .SoilTerrain => 12u32
+    }
+}
+
+/// Complete SI physical + procedural PBR parameters for one material.
+@derive(Copy)
+pub struct MaterialProps {
+    pub category: MaterialCategory
+    pub failure_mode: FailureMode
+    pub surface_kind: ProceduralSurfaceKind
+
+    // Mechanical properties (SI)
+    pub density: f64                 // kg / m^3
+    pub youngs_modulus: f64          // Pa
+    pub poisson_ratio: f64           // dimensionless [0.0, 0.499]
+    pub yield_tensile: f64           // Pa
+    pub ultimate_tensile: f64        // Pa
+    pub ultimate_compressive: f64    // Pa
+    pub shear_strength: f64          // Pa
+    pub fracture_toughness: f64      // MPa * sqrt(m)
+    pub static_friction: f64         // dimensionless
+    pub dynamic_friction: f64        // dimensionless
+    pub restitution: f64             // [0.0, 1.0]
+
+    // Thermal properties (SI)
+    pub thermal_conductivity: f64    // W / (m * K)
+    pub specific_heat: f64           // J / (kg * K)
+    pub softening_point_k: f64       // K (strength begins degrading)
+    pub melting_point_k: f64         // K (loss of structural rigidity / phase change)
+    pub latent_heat: f64             // J / kg
+    pub ignition_temp_k: f64         // K (0.0 if non-combustible / inert)
+    pub burn_energy: f64             // J / kg (exothermic release on combustion)
+    pub emissivity: f64              // [0.0, 1.0]
+
+    // Electrical properties (SI)
+    pub resistivity_20c: f64         // Ohm * m at 293.15 K
+    pub temp_coeff_alpha: f64        // 1 / K (linear temperature coefficient of resistivity)
+    pub dielectric_strength: f64     // V / m (breakdown field)
+    pub relative_permittivity: f64   // epsilon_r
+
+    // Energetic properties (0.0 for non-energetic materials)
+    pub detonation_velocity: f64     // m / s (0 for deflagrating / inert)
+    pub detonation_energy: f64       // J / kg (specific chemical detonation energy)
+    pub cj_pressure: f64             // Pa (Chapman-Jouguet pressure)
+    pub impact_sensitivity_j: f64    // J (drop-impact shock initiation threshold; 0 = insensitive)
+    pub is_high_explosive: bool
+
+    // Procedural HD PBR appearance (linear Rec.709 RGB)
+    pub albedo_r: f32
+    pub albedo_g: f32
+    pub albedo_b: f32
+    pub metallic: f32
+    pub roughness: f32
+    pub clearcoat: f32
+    pub anisotropy: f32
+    pub pattern_scale_m: f32
+}
+
+/// Named material entry inside the Crucible registry.
+pub struct PhysicalMaterial {
+    pub id: u32
+    pub slug: str
+    pub name: str
+    pub props: MaterialProps
+}
+
+/// Computes electrical resistivity rho(T) in Ohm*m at temperature `temp_k`, clamped safely.
+pub fn resistivity_at(p: MaterialProps, temp_k: f64) -> f64 {
+    let dt = temp_k - T_REF_K
+    let factor = 1.0 + p.temp_coeff_alpha * dt
+    let clamped = if factor < 0.05 { 0.05 } else if factor > 100.0 { 100.0 } else { factor }
+    p.resistivity_20c * clamped
+}
+
+/// Computes electrical conductivity sigma(T) in S/m.
+pub fn conductivity_at(p: MaterialProps, temp_k: f64) -> f64 {
+    let rho = resistivity_at(p, temp_k)
+    if rho <= 1.0e-18 { 1.0e18 } else { 1.0 / rho }
+}
+
+/// Returns true if the material is electrically conductive enough to carry meaningful circuit current.
+pub fn is_conductor(p: MaterialProps) -> bool {
+    p.resistivity_20c < 1.0e-2
+}
+
+/// Returns true if the material can detonate or undergo rapid exothermic energetic release.
+pub fn is_energetic(p: MaterialProps) -> bool {
+    p.detonation_energy > 0.0 || p.category is MaterialCategory.Energetic
+}
+
+/// Computes thermal structural strength retention factor in [0.0, 1.0] at `temp_k`.
+/// Below `softening_point_k` strength is 1.0; smoothly drops to 0.0 at `melting_point_k`.
+pub fn strength_factor_at(p: MaterialProps, temp_k: f64) -> f64 {
+    if temp_k <= p.softening_point_k { return 1.0 }
+    if temp_k >= p.melting_point_k { return 0.0 }
+    let span = p.melting_point_k - p.softening_point_k
+    if span <= 1.0e-6 { return 0.0 }
+    let t = (temp_k - p.softening_point_k) / span
+    // Smooth cubic falloff matching real structural steel/polymer softening curves
+    let rem = 1.0 - t
+    rem * rem * (1.0 + 2.0 * t)
+}
+
+/// Effective thermal conductivity at temperature `temp_k` (accounts for mild phonon scattering drop).
+pub fn thermal_conductivity_at(p: MaterialProps, temp_k: f64) -> f64 {
+    let ratio = if temp_k > T_REF_K {
+        let s = 1.0 / (1.0 + 0.00025 * (temp_k - T_REF_K))
+        if s < 0.35 { 0.35 } else { s }
+    } else {
+        1.0
+    }
+    p.thermal_conductivity * ratio
+}
+
+/// Approximate physically based blackbody emissive RGB radiance factor for glowing hot bodies (> 750 K).
+pub fn blackbody_rgb(temp_k: f64) -> (f32, f32, f32) {
+    if temp_k < 750.0 { return (0.0, 0.0, 0.0) }
+    let t = (temp_k - 750.0) / 2250.0
+    let u = if t > 1.5 { 1.5 } else { t }
+    let intensity = (u * u * 6.0).to_f32()
+    let r = intensity
+    let g = if u > 0.2 { ((u - 0.2) * (u - 0.2) * 4.5).to_f32() } else { 0.0 }
+    let b = if u > 0.55 { ((u - 0.55) * (u - 0.55) * 3.8).to_f32() } else { 0.0 }
+    (r, g, b)
+}
+
+/// Checks physical sanity of a `MaterialProps` record (used by tests and custom material loader).
+pub fn is_valid_props(p: MaterialProps) -> bool {
+    if !(p.density > 0.0) || !std.f64.is_finite(p.density) { return false }
+    if !(p.youngs_modulus >= 0.0) || !std.f64.is_finite(p.youngs_modulus) { return false }
+    if !(p.poisson_ratio >= 0.0 && p.poisson_ratio < 0.5) { return false }
+    if !(p.ultimate_tensile >= 0.0 && p.ultimate_compressive >= 0.0 && p.shear_strength >= 0.0) { return false }
+    if !(p.thermal_conductivity > 0.0 && p.specific_heat > 0.0) { return false }
+    if !(p.softening_point_k > 0.0 && p.melting_point_k >= p.softening_point_k) { return false }
+    if !(p.resistivity_20c > 0.0 && p.dielectric_strength >= 0.0) { return false }
+    if !(p.static_friction >= 0.0 && p.dynamic_friction >= 0.0) { return false }
+    if !(p.restitution >= 0.0 && p.restitution <= 1.0) { return false }
+    if !(p.emissivity >= 0.0 && p.emissivity <= 1.0) { return false }
+    if !(p.pattern_scale_m > 0.0) { return false }
+    true
+}
+
+/// Registry holding the built-in 64 physical materials plus any runtime user-defined custom materials.
+pub struct MaterialRegistry {
+    pub items: Vec<PhysicalMaterial>
+}
+
+pub fn MaterialRegistry.default() -> MaterialRegistry {
+    MaterialRegistry { items: build_builtin_catalog() }
+}
+
+pub fn MaterialRegistry.len(r: MaterialRegistry) -> u64 {
+    r.items.len()
+}
+
+pub fn MaterialRegistry.get_props(r: MaterialRegistry, id: u32) -> Option<MaterialProps> {
+    let idx = id.to_u64()
+    if idx < r.items.len() {
+        .Some(r.items[idx].props)
+    } else {
+        .None
+    }
+}
+
+pub fn MaterialRegistry.find_id(r: MaterialRegistry, slug: str) -> Option<u32> {
+    for i in 0..r.items.len() {
+        if r.items[i].slug == slug {
+            return .Some(r.items[i].id)
+        }
+    }
+    .None
+}
+
+pub fn MaterialRegistry.find_props(r: MaterialRegistry, slug: str) -> Option<MaterialProps> {
+    let .Some(id) = r.find_id(slug) else { return .None }
+    r.get_props(id)
+}
+
+pub fn MaterialRegistry.register_custom(mut r: MaterialRegistry, slug: str, name: str, props: MaterialProps) -> Result<u32, str> {
+    if slug.len() == 0 { return .Err("material slug cannot be empty") }
+    if !is_valid_props(props) { return .Err("material physical properties failed SI sanity check") }
+    if r.find_id(slug) is .Some(_) { return .Err("duplicate material slug") }
+    let id = r.items.len().to_u32()
+    r.items.push(PhysicalMaterial { id, slug: slug.clone(), name: name.clone(), props })
+    .Ok(id)
 }

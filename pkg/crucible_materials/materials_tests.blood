@@ -1,0 +1,75 @@
+namespace crucible_materials
+
+test "catalog has 64 physically valid unique materials" {
+    let reg = MaterialRegistry.default()
+    assert reg.len() == 64
+    for i in 0..reg.len() {
+        let m = reg.items.get_view(i)
+        assert m is .Some(_)
+        let item = reg.items[i]
+        assert item.id == i.to_u32()
+        assert is_valid_props(item.props)
+        assert reg.find_id(item.slug) == .Some(item.id)
+    }
+    assert reg.find_id("copper") == .Some(MAT_COPPER)
+    assert reg.find_id("c4_rdx") == .Some(MAT_C4_RDX)
+    assert reg.find_id("fr4_pcb") == .Some(MAT_FR4_PCB)
+    assert reg.find_id("clay_brick") == .Some(MAT_CLAY_BRICK)
+    assert reg.find_id("thermite") == .Some(MAT_THERMITE)
+}
+
+test "metals increase resistivity with temperature and conduct while FR4 insulates" {
+    let reg = MaterialRegistry.default()
+    let .Some(cu) = reg.get_props(MAT_COPPER) else { assert false; return }
+    let .Some(fr4) = reg.get_props(MAT_FR4_PCB) else { assert false; return }
+    assert is_conductor(cu)
+    assert !is_conductor(fr4)
+    let rho_cold = resistivity_at(cu, 293.15)
+    let rho_hot = resistivity_at(cu, 593.15)
+    assert rho_hot > rho_cold * 2.0
+    assert conductivity_at(cu, 293.15) > 5.0e7
+}
+
+test "thermal softening degrades structural strength smoothly to melting point" {
+    let reg = MaterialRegistry.default()
+    let .Some(steel) = reg.get_props(MAT_STEEL_S355) else { assert false; return }
+    assert strength_factor_at(steel, 300.0) == 1.0
+    let mid = 0.5 * (steel.softening_point_k + steel.melting_point_k)
+    let f_mid = strength_factor_at(steel, mid)
+    assert f_mid > 0.45 && f_mid < 0.55
+    assert strength_factor_at(steel, steel.melting_point_k) == 0.0
+    assert strength_factor_at(steel, steel.melting_point_k + 500.0) == 0.0
+}
+
+test "blackbody glow stays dark below 750K and brightens above 1200K" {
+    let (r0, g0, b0) = blackbody_rgb(300.0)
+    assert r0 == 0.0 && g0 == 0.0 && b0 == 0.0
+    let (r1, g1, b1) = blackbody_rgb(1600.0)
+    assert r1 > g1 && g1 > 0.0
+    let (r2, g2, b2) = blackbody_rgb(2600.0)
+    assert r2 > r1 && b2 > b1
+}
+
+test "custom JSON material round-trip and validation" {
+    let reg = MaterialRegistry.default()
+    let custom = CustomMaterialDef {
+        slug: "inconel_718"
+        name: "Inconel 718 Superalloy"
+        category: "metal"
+        failure_mode: "ductile"
+        surface_kind: "metal_brushed"
+        density: 8190.0
+        youngs_modulus: 205.0e9
+        yield_tensile: 1035.0e6
+        ultimate_tensile: 1240.0e6
+        melting_point_k: 1609.0
+    }
+    let encoded = encode_custom_material(custom)
+    let res = reg.register_custom_json(encoded)
+    assert res is .Ok(64u32)
+    assert reg.len() == 65
+    let .Some(p) = reg.find_props("inconel_718") else { assert false; return }
+    assert p.density == 8190.0
+    // Reject duplicate slug
+    assert reg.register_custom_json(encoded) is .Err(_)
+}
