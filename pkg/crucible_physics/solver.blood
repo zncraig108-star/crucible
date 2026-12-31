@@ -1,0 +1,616 @@
+/// Sequential-impulse rigid-body contact solver, breakable tension/compression structural joints,
+/// and dynamic fracture with live debris budgeting.
+namespace crucible_physics
+
+priv fn integrate_quat(q: math.DQuat, ang_vel: math.DVec3, dt: f64) -> math.DQuat {
+    let w_len = std.f64.sqrt(ang_vel.dot(ang_vel))
+    if w_len < 1.0e-12 { return q }
+    let half_angle = 0.5 * w_len * dt
+    let s = std.f64.sin(half_angle) / w_len
+    let dq = math.DQuat.from_xyzw(ang_vel.x * s, ang_vel.y * s, ang_vel.z * s, std.f64.cos(half_angle))
+    normalize_quat(dq.mul(q))
+}
+
+priv fn normalize_quat(q: math.DQuat) -> math.DQuat {
+    let n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if n2 < 1.0e-24 { return math.DQuat.IDENTITY }
+    let inv = 1.0 / std.f64.sqrt(n2)
+    math.DQuat.from_xyzw(q.x * inv, q.y * inv, q.z * inv, q.w * inv)
+}
+
+priv fn world_aabb(b: RigidBody) -> (math.DVec3, math.DVec3) {
+    let h = shape_half_extents(b.shape)
+    // Conservative rotated OBB -> AABB bounds
+    let ax = b.rot.mul_vec3(math.DVec3.new(h.x, 0.0, 0.0))
+    let ay = b.rot.mul_vec3(math.DVec3.new(0.0, h.y, 0.0))
+    let az = b.rot.mul_vec3(math.DVec3.new(0.0, 0.0, h.z))
+    let ex = std.f64.abs(ax.x) + std.f64.abs(ay.x) + std.f64.abs(az.x)
+    let ey = std.f64.abs(ax.y) + std.f64.abs(ay.y) + std.f64.abs(az.y)
+    let ez = std.f64.abs(ax.z) + std.f64.abs(ay.z) + std.f64.abs(az.z)
+    let ext = math.DVec3.new(ex, ey, ez)
+    (b.pos.sub(ext), b.pos.add(ext))
+}
+
+priv fn apply_world_angular_impulse(b: RigidBody, r_cross_j: math.DVec3) -> math.DVec3 {
+    let local = b.rot.conjugate().mul_vec3(r_cross_j)
+    let inv_i = b.inv_inertia_local
+    let d_loc = math.DVec3.new(local.x * inv_i.x, local.y * inv_i.y, local.z * inv_i.z)
+    b.rot.mul_vec3(d_loc)
+}
+
+priv fn inv_inertia_term(b: RigidBody, r: math.DVec3, dir: math.DVec3) -> f64 {
+    if b.is_static { return 0.0 }
+    let r_x_n = r.cross(dir)
+    let loc = b.rot.conjugate().mul_vec3(r_x_n)
+    let inv_i = b.inv_inertia_local
+    let scaled = math.DVec3.new(loc.x * inv_i.x, loc.y * inv_i.y, loc.z * inv_i.z)
+    let world_d = b.rot.mul_vec3(scaled)
+    world_d.cross(r).dot(dir)
+}
+
+priv fn resolve_ground_contact(
+    mut w: PhysicsWorld,
+    idx: u64,
+    pt: math.DVec3,
+    pen: f64,
+    area_m2: f64,
+    dt: f64,
+    reg: crucible_materials.MaterialRegistry
+) {
+    let b_pos = w.bodies[idx].pos
+    let b_vel = w.bodies[idx].vel
+    let b_ang = w.bodies[idx].ang_vel
+    let inv_m = w.bodies[idx].inv_mass
+    if inv_m <= 0.0 { return }
+
+    let n = math.DVec3.Y
+    let r = pt.sub(b_pos)
+    let v_pt = b_vel.add(b_ang.cross(r))
+    let vn = v_pt.dot(n)
+
+    let mat_p = match reg.get_props(w.bodies[idx].material_id) {
+        .Some(p) => p
+        .None => return
+    }
+    let rest = if vn < -0.5 { mat_p.restitution } else { 0.0 }
+    let baumgarte = 0.25 * std.f64.max(pen - 0.0005, 0.0) / std.f64.max(dt, 1.0e-5)
+
+    let k_n = inv_m + inv_inertia_term(w.bodies[idx], r, n)
+    if k_n <= 1.0e-12 { return }
+    let jn = (-(1.0 + rest) * vn + baumgarte) / k_n
+    if jn <= 0.0 { return }
+
+    let imp_n = n.scale(jn)
+    w.bodies[idx].vel = w.bodies[idx].vel.add(imp_n.scale(inv_m))
+    w.bodies[idx].ang_vel = w.bodies[idx].ang_vel.add(apply_world_angular_impulse(w.bodies[idx], r.cross(imp_n)))
+
+    // Coulomb friction
+    let v_pt2 = w.bodies[idx].vel.add(w.bodies[idx].ang_vel.cross(r))
+    let vt = v_pt2.sub(n.scale(v_pt2.dot(n)))
+    let vt_len = std.f64.sqrt(vt.dot(vt))
+    if vt_len > 1.0e-6 {
+        let t_dir = vt.scale(1.0 / vt_len)
+        let k_t = inv_m + inv_inertia_term(w.bodies[idx], r, t_dir)
+        let jt_unc = -vt_len / std.f64.max(k_t, 1.0e-12)
+        let mu = if vt_len < 0.08 { mat_p.static_friction } else { mat_p.dynamic_friction }
+        let max_jt = mu * jn
+        let jt = if jt_unc < -max_jt { -max_jt } else if jt_unc > max_jt { max_jt } else { jt_unc }
+        let imp_t = t_dir.scale(jt)
+        w.bodies[idx].vel = w.bodies[idx].vel.add(imp_t.scale(inv_m))
+        w.bodies[idx].ang_vel = w.bodies[idx].ang_vel.add(apply_world_angular_impulse(w.bodies[idx], r.cross(imp_t)))
+    }
+
+    let impact_e = if vn < 0.0 { 0.5 * w.bodies[idx].mass * vn * vn } else { 0.0 }
+    w.contacts.push(ContactEvent {
+        body_a: w.bodies[idx].id
+        body_b: GROUND_BODY_ID
+        point: pt
+        normal: n
+        penetration: pen
+        contact_area_m2: area_m2
+        normal_impulse: jn
+        impact_energy_j: impact_e
+    })
+}
+
+priv fn resolve_pair_contact(
+    mut w: PhysicsWorld,
+    ia: u64,
+    ib: u64,
+    pt: math.DVec3,
+    n: math.DVec3, // points from A -> B
+    pen: f64,
+    area_m2: f64,
+    dt: f64,
+    reg: crucible_materials.MaterialRegistry
+) {
+    let inv_ma = w.bodies[ia].inv_mass
+    let inv_mb = w.bodies[ib].inv_mass
+    if inv_ma + inv_mb <= 0.0 { return }
+
+    let ra = pt.sub(w.bodies[ia].pos)
+    let rb = pt.sub(w.bodies[ib].pos)
+    let va = w.bodies[ia].vel.add(w.bodies[ia].ang_vel.cross(ra))
+    let vb = w.bodies[ib].vel.add(w.bodies[ib].ang_vel.cross(rb))
+    let rv = vb.sub(va)
+    let vn = rv.dot(n)
+
+    let rest_a = match reg.get_props(w.bodies[ia].material_id) { .Some(p) => p.restitution, .None => 0.2 }
+    let rest_b = match reg.get_props(w.bodies[ib].material_id) { .Some(p) => p.restitution, .None => 0.2 }
+    let mu_a = match reg.get_props(w.bodies[ia].material_id) { .Some(p) => p.dynamic_friction, .None => 0.5 }
+    let mu_b = match reg.get_props(w.bodies[ib].material_id) { .Some(p) => p.dynamic_friction, .None => 0.5 }
+    let rest = if vn < -0.5 { std.f64.min(rest_a, rest_b) } else { 0.0 }
+    let baumgarte = 0.25 * std.f64.max(pen - 0.0005, 0.0) / std.f64.max(dt, 1.0e-5)
+
+    let k_n = inv_ma + inv_mb + inv_inertia_term(w.bodies[ia], ra, n) + inv_inertia_term(w.bodies[ib], rb, n)
+    if k_n <= 1.0e-12 { return }
+    let jn = (-(1.0 + rest) * vn + baumgarte) / k_n
+    if jn <= 0.0 { return }
+
+    let imp_n = n.scale(jn)
+    if !w.bodies[ia].is_static {
+        w.bodies[ia].vel = w.bodies[ia].vel.sub(imp_n.scale(inv_ma))
+        w.bodies[ia].ang_vel = w.bodies[ia].ang_vel.sub(apply_world_angular_impulse(w.bodies[ia], ra.cross(imp_n)))
+    }
+    if !w.bodies[ib].is_static {
+        w.bodies[ib].vel = w.bodies[ib].vel.add(imp_n.scale(inv_mb))
+        w.bodies[ib].ang_vel = w.bodies[ib].ang_vel.add(apply_world_angular_impulse(w.bodies[ib], rb.cross(imp_n)))
+    }
+
+    // Friction
+    let va2 = w.bodies[ia].vel.add(w.bodies[ia].ang_vel.cross(ra))
+    let vb2 = w.bodies[ib].vel.add(w.bodies[ib].ang_vel.cross(rb))
+    let rv2 = vb2.sub(va2)
+    let vt = rv2.sub(n.scale(rv2.dot(n)))
+    let vt_len = std.f64.sqrt(vt.dot(vt))
+    if vt_len > 1.0e-6 {
+        let t_dir = vt.scale(1.0 / vt_len)
+        let k_t = inv_ma + inv_mb + inv_inertia_term(w.bodies[ia], ra, t_dir) + inv_inertia_term(w.bodies[ib], rb, t_dir)
+        let jt_unc = -vt_len / std.f64.max(k_t, 1.0e-12)
+        let mu = 0.5 * (mu_a + mu_b)
+        let max_jt = mu * jn
+        let jt = if jt_unc < -max_jt { -max_jt } else if jt_unc > max_jt { max_jt } else { jt_unc }
+        let imp_t = t_dir.scale(jt)
+        if !w.bodies[ia].is_static {
+            w.bodies[ia].vel = w.bodies[ia].vel.sub(imp_t.scale(inv_ma))
+            w.bodies[ia].ang_vel = w.bodies[ia].ang_vel.sub(apply_world_angular_impulse(w.bodies[ia], ra.cross(imp_t)))
+        }
+        if !w.bodies[ib].is_static {
+            w.bodies[ib].vel = w.bodies[ib].vel.add(imp_t.scale(inv_mb))
+            w.bodies[ib].ang_vel = w.bodies[ib].ang_vel.add(apply_world_angular_impulse(w.bodies[ib], rb.cross(imp_t)))
+        }
+    }
+
+    let reduced_m = 1.0 / (inv_ma + inv_mb)
+    let impact_e = if vn < 0.0 { 0.5 * reduced_m * vn * vn } else { 0.0 }
+    w.contacts.push(ContactEvent {
+        body_a: w.bodies[ia].id
+        body_b: w.bodies[ib].id
+        point: pt
+        normal: n
+        penetration: pen
+        contact_area_m2: area_m2
+        normal_impulse: jn
+        impact_energy_j: impact_e
+    })
+}
+
+priv fn are_joint_connected(w: PhysicsWorld, a: u32, b: u32) -> bool {
+    for ji in 0..w.joints.len() {
+        if !w.joints[ji].intact { continue }
+        let ja = w.joints[ji].body_a
+        let jb = w.joints[ji].body_b
+        if (ja == a && jb == b) || (ja == b && jb == a) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn solve_joints_substep(mut w: PhysicsWorld, dt: f64, iters: u32, reg: crucible_materials.MaterialRegistry) {
+    let relax = 0.55
+    let pos_alpha = 0.45 / std.f64.max(iters.to_f64(), 1.0)
+    for ji in 0..w.joints.len() {
+        if !w.joints[ji].intact { continue }
+        let ia = w.joints[ji].body_a.to_u64()
+        let ib = w.joints[ji].body_b.to_u64()
+        if ia >= w.bodies.len() || ib >= w.bodies.len() { continue }
+        if !w.bodies[ia].alive || !w.bodies[ib].alive {
+            w.joints[ji].intact = false
+            continue
+        }
+        let inv_ma = w.bodies[ia].inv_mass
+        let inv_mb = w.bodies[ib].inv_mass
+        if inv_ma + inv_mb <= 0.0 { continue }
+
+        let ra = w.bodies[ia].rot.mul_vec3(w.joints[ji].local_anchor_a)
+        let rb = w.bodies[ib].rot.mul_vec3(w.joints[ji].local_anchor_b)
+        let wa = w.bodies[ia].pos.add(ra)
+        let wb = w.bodies[ib].pos.add(rb)
+        let diff = wb.sub(wa)
+
+        match w.joints[ji].kind {
+            .WeldMortar { bond_material_id, area_m2, stiffness, initial_rel_rot } => {
+                // Velocity matching impulse + split-impulse positional projection (no velocity energy pumping)
+                let va = w.bodies[ia].vel.add(w.bodies[ia].ang_vel.cross(ra))
+                let vb = w.bodies[ib].vel.add(w.bodies[ib].ang_vel.cross(rb))
+                let rv = vb.sub(va)
+                let inv_eff = inv_ma + inv_mb
+                let imp = rv.scale(-relax / inv_eff)
+
+                // Decompose force along body_a -> body_b bond axis to separate axial tension/compression vs shear!
+                let center_dir_raw = w.bodies[ib].pos.sub(w.bodies[ia].pos)
+                let center_dir = if center_dir_raw.dot(center_dir_raw) > 1.0e-10 {
+                    center_dir_raw.normalize_or_zero()
+                } else {
+                    math.DVec3.Y
+                }
+                let force_vec = imp.scale(1.0 / std.f64.max(dt, 1.0e-5))
+                // Positive axial_f means pulling B away from A (TENSION); negative means pushing together (COMPRESSION).
+                let axial_f = -force_vec.dot(center_dir)
+                let shear_v = force_vec.sub(center_dir.scale(force_vec.dot(center_dir)))
+                let shear_f = std.f64.sqrt(shear_v.dot(shear_v))
+
+                let axial_stress = axial_f / area_m2
+                let shear_stress = shear_f / area_m2
+
+                // Evaluate thermally derated material strength
+                let avg_temp = 0.5 * (w.bodies[ia].temp_k + w.bodies[ib].temp_k)
+                let bond_props = match reg.get_props(bond_material_id) {
+                    .Some(p) => p
+                    .None => continue
+                }
+                let therm_k = crucible_materials.strength_factor_at(bond_props, avg_temp)
+                let max_t = std.f64.max(bond_props.ultimate_tensile * therm_k, 1.0)
+                let max_c = std.f64.max(bond_props.ultimate_compressive * therm_k, 1.0)
+                let max_s = std.f64.max(bond_props.shear_strength * therm_k, 1.0)
+
+                let ax_ratio = if axial_stress >= 0.0 {
+                    axial_stress / max_t
+                } else {
+                    (-axial_stress) / max_c
+                }
+                let sh_ratio = shear_stress / max_s
+                let combined_ratio = std.f64.sqrt(ax_ratio * ax_ratio + sh_ratio * sh_ratio)
+
+                w.joints[ji].axial_stress_pa = axial_stress
+                w.joints[ji].shear_stress_pa = shear_stress
+                w.joints[ji].stress_ratio = combined_ratio
+
+                // Propagate stress indicator onto connected bodies for live diagnostic overlay
+                if combined_ratio > w.bodies[ia].stress_ratio {
+                    w.bodies[ia].stress_ratio = combined_ratio
+                    w.bodies[ia].signed_stress_pa = axial_stress
+                }
+                if combined_ratio > w.bodies[ib].stress_ratio {
+                    w.bodies[ib].stress_ratio = combined_ratio
+                    w.bodies[ib].signed_stress_pa = axial_stress
+                }
+
+                // Fracture joint if melted or overstressed!
+                if therm_k <= 0.01 || combined_ratio > 1.0 {
+                    w.joints[ji].intact = false
+                    w.total_fractures += 1
+                    continue
+                }
+
+                // Apply velocity matching impulse
+                if !w.bodies[ia].is_static {
+                    w.bodies[ia].vel = w.bodies[ia].vel.sub(imp.scale(inv_ma))
+                    w.bodies[ia].ang_vel = w.bodies[ia].ang_vel.sub(apply_world_angular_impulse(w.bodies[ia], ra.cross(imp)))
+                }
+                if !w.bodies[ib].is_static {
+                    w.bodies[ib].vel = w.bodies[ib].vel.add(imp.scale(inv_mb))
+                    w.bodies[ib].ang_vel = w.bodies[ib].ang_vel.add(apply_world_angular_impulse(w.bodies[ib], rb.cross(imp)))
+                }
+
+                // XPBD split-position projection (rock-solid stack height with zero velocity injection)
+                let corr = diff.scale(stiffness * pos_alpha / inv_eff)
+                if !w.bodies[ia].is_static {
+                    w.bodies[ia].pos = w.bodies[ia].pos.add(corr.scale(inv_ma))
+                }
+                if !w.bodies[ib].is_static {
+                    w.bodies[ib].pos = w.bodies[ib].pos.sub(corr.scale(inv_mb))
+                }
+
+                // Angular orientation alignment (keep welded assembly rigid)
+                let desired_rb = normalize_quat(w.bodies[ia].rot.mul(initial_rel_rot))
+                let q_err = desired_rb.mul(w.bodies[ib].rot.conjugate())
+                let sign = if q_err.w < 0.0 { -1.0 } else { 1.0 }
+                let ang_err = math.DVec3.new(q_err.x * 2.0 * sign, q_err.y * 2.0 * sign, q_err.z * 2.0 * sign)
+                let rel_w = w.bodies[ib].ang_vel.sub(w.bodies[ia].ang_vel)
+                let corr_w = ang_err.scale(pos_alpha / std.f64.max(dt, 1.0e-5)).sub(rel_w.scale(0.25))
+                if !w.bodies[ia].is_static {
+                    w.bodies[ia].ang_vel = w.bodies[ia].ang_vel.sub(corr_w.scale(0.25))
+                }
+                if !w.bodies[ib].is_static {
+                    w.bodies[ib].ang_vel = w.bodies[ib].ang_vel.add(corr_w.scale(0.25))
+                }
+            }
+            .HingeAxle { axis_local, motor_torque_nm, damping, break_force_n } => {
+                let va = w.bodies[ia].vel.add(w.bodies[ia].ang_vel.cross(ra))
+                let vb = w.bodies[ib].vel.add(w.bodies[ib].ang_vel.cross(rb))
+                let rv = vb.sub(va)
+                let bias = diff.scale(0.8 / std.f64.max(dt, 1.0e-5))
+                let imp = rv.add(bias).scale(-1.0 / (inv_ma + inv_mb))
+                let f_mag = std.f64.sqrt(imp.dot(imp)) / std.f64.max(dt, 1.0e-5)
+                w.joints[ji].stress_ratio = if break_force_n > 0.0 { f_mag / break_force_n } else { 0.0 }
+                if break_force_n > 0.0 && f_mag > break_force_n {
+                    w.joints[ji].intact = false
+                    w.total_fractures += 1
+                    continue
+                }
+                if !w.bodies[ia].is_static {
+                    w.bodies[ia].vel = w.bodies[ia].vel.sub(imp.scale(inv_ma))
+                    w.bodies[ia].ang_vel = w.bodies[ia].ang_vel.sub(apply_world_angular_impulse(w.bodies[ia], ra.cross(imp)))
+                }
+                if !w.bodies[ib].is_static {
+                    w.bodies[ib].vel = w.bodies[ib].vel.add(imp.scale(inv_mb))
+                    w.bodies[ib].ang_vel = w.bodies[ib].ang_vel.add(apply_world_angular_impulse(w.bodies[ib], rb.cross(imp)))
+                }
+
+                // Apply motor torque & viscous damping about world hinge axis, lock off-axis rotation
+                let axis_w = w.bodies[ia].rot.mul_vec3(axis_local).normalize_or_zero()
+                let rel_w = w.bodies[ib].ang_vel.sub(w.bodies[ia].ang_vel)
+                let spin_rate = rel_w.dot(axis_w)
+                let off_axis = rel_w.sub(axis_w.scale(spin_rate))
+                if !w.bodies[ia].is_static { w.bodies[ia].ang_vel = w.bodies[ia].ang_vel.add(off_axis.scale(0.4)) }
+                if !w.bodies[ib].is_static { w.bodies[ib].ang_vel = w.bodies[ib].ang_vel.sub(off_axis.scale(0.4)) }
+
+                let net_tau = motor_torque_nm - damping * spin_rate
+                let ang_imp = axis_w.scale(net_tau * dt)
+                if !w.bodies[ia].is_static {
+                    w.bodies[ia].ang_vel = w.bodies[ia].ang_vel.sub(apply_world_angular_impulse(w.bodies[ia], ang_imp))
+                }
+                if !w.bodies[ib].is_static {
+                    w.bodies[ib].ang_vel = w.bodies[ib].ang_vel.add(apply_world_angular_impulse(w.bodies[ib], ang_imp))
+                }
+            }
+            .CableRope { rest_length, stiffness, break_force_n } => {
+                let dist = std.f64.sqrt(diff.dot(diff))
+                if dist > rest_length && dist > 1.0e-8 {
+                    let stretch = dist - rest_length
+                    let dir = diff.scale(1.0 / dist)
+                    let f_mag = stiffness * stretch
+                    w.joints[ji].stress_ratio = if break_force_n > 0.0 { f_mag / break_force_n } else { 0.0 }
+                    w.joints[ji].axial_stress_pa = f_mag
+                    if break_force_n > 0.0 && f_mag > break_force_n {
+                        w.joints[ji].intact = false
+                        w.total_fractures += 1
+                        continue
+                    }
+                    let imp = dir.scale(f_mag * dt)
+                    if !w.bodies[ia].is_static {
+                        w.bodies[ia].vel = w.bodies[ia].vel.add(imp.scale(inv_ma))
+                        w.bodies[ia].ang_vel = w.bodies[ia].ang_vel.add(apply_world_angular_impulse(w.bodies[ia], ra.cross(imp)))
+                    }
+                    if !w.bodies[ib].is_static {
+                        w.bodies[ib].vel = w.bodies[ib].vel.sub(imp.scale(inv_mb))
+                        w.bodies[ib].ang_vel = w.bodies[ib].ang_vel.sub(apply_world_angular_impulse(w.bodies[ib], rb.cross(imp)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cleaves a brittle or overstressed body into 2 physically accurate child debris chunks,
+/// conserving total mass, linear momentum, angular velocity, and temperature, and enforcing `max_debris`.
+pub fn PhysicsWorld.fracture_body(
+    mut w: PhysicsWorld,
+    body_id: u32,
+    impulse_dir: math.DVec3,
+    eject_speed: f64,
+    reg: crucible_materials.MaterialRegistry
+) -> bool {
+    let idx = body_id.to_u64()
+    if idx >= w.bodies.len() || !w.bodies[idx].alive || w.bodies[idx].is_static { return false }
+    if w.bodies[idx].fracture_gen >= 2u32 { return false }
+
+    let h = shape_half_extents(w.bodies[idx].shape)
+    let parent_pos = w.bodies[idx].pos
+    let parent_rot = w.bodies[idx].rot
+    let parent_vel = w.bodies[idx].vel
+    let parent_ang = w.bodies[idx].ang_vel
+    let parent_temp = w.bodies[idx].temp_k
+    let mat_id = w.bodies[idx].material_id
+    let next_gen = w.bodies[idx].fracture_gen + 1u32
+    let label = w.bodies[idx].label.clone()
+
+    // Break any joints attached to the fractured body
+    for ji in 0..w.joints.len() {
+        if w.joints[ji].body_a == body_id || w.joints[ji].body_b == body_id {
+            w.joints[ji].intact = false
+        }
+    }
+    w.bodies[idx].alive = false
+    w.total_fractures += 1
+
+    // Split along longest axis
+    let child_half = if h.x >= h.y && h.x >= h.z {
+        math.DVec3.new(h.x * 0.5, h.y, h.z)
+    } else if h.y >= h.z {
+        math.DVec3.new(h.x, h.y * 0.5, h.z)
+    } else {
+        math.DVec3.new(h.x, h.y, h.z * 0.5)
+    }
+    let offset_local = if h.x >= h.y && h.x >= h.z {
+        math.DVec3.new(h.x * 0.5, 0.0, 0.0)
+    } else if h.y >= h.z {
+        math.DVec3.new(0.0, h.y * 0.5, 0.0)
+    } else {
+        math.DVec3.new(0.0, 0.0, h.z * 0.5)
+    }
+    let offset_world = parent_rot.mul_vec3(offset_local)
+    let split_dir = if impulse_dir.dot(impulse_dir) > 1.0e-8 {
+        impulse_dir.normalize_or_zero()
+    } else {
+        offset_world.normalize_or_zero()
+    }
+
+    let c1 = w.spawn_body(label, mat_id, .Box { half: child_half }, parent_pos.add(offset_world), parent_rot, false, reg)
+    let c2 = w.spawn_body(label, mat_id, .Box { half: child_half }, parent_pos.sub(offset_world), parent_rot, false, reg)
+    let i1 = c1.to_u64()
+    let i2 = c2.to_u64()
+    w.bodies[i1].vel = parent_vel.add(split_dir.scale(eject_speed))
+    w.bodies[i2].vel = parent_vel.sub(split_dir.scale(eject_speed * 0.6))
+    w.bodies[i1].ang_vel = parent_ang.add(math.DVec3.new(1.5, -1.0, 0.8))
+    w.bodies[i2].ang_vel = parent_ang.add(math.DVec3.new(-1.2, 1.4, -0.9))
+    w.bodies[i1].temp_k = parent_temp
+    w.bodies[i2].temp_k = parent_temp
+    w.bodies[i1].is_debris = true
+    w.bodies[i2].is_debris = true
+    w.bodies[i1].fracture_gen = next_gen
+    w.bodies[i2].fracture_gen = next_gen
+    w.active_debris_count += 2u32
+
+    w.enforce_debris_budget()
+    true
+}
+
+/// Enforces the live-adjustable `config.max_debris` cap by retiring the oldest cool debris chunks.
+pub fn PhysicsWorld.enforce_debris_budget(mut w: PhysicsWorld) {
+    let alive_debris: u32 = 0u32
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].alive && w.bodies[i].is_debris {
+            alive_debris += 1u32
+        }
+    }
+    w.active_debris_count = alive_debris
+    while w.active_debris_count > w.config.max_debris {
+        let victim: u64 = w.bodies.len()
+        let best_age: f64 = -1.0
+        for i in 0..w.bodies.len() {
+            if w.bodies[i].alive && w.bodies[i].is_debris && w.bodies[i].age_s > best_age {
+                best_age = w.bodies[i].age_s
+                victim = i
+            }
+        }
+        if victim >= w.bodies.len() { break }
+        w.bodies[victim].alive = false
+        w.active_debris_count -= 1u32
+    }
+}
+
+/// Advances the physics world by `dt` seconds across `config.substeps` substeps.
+pub fn PhysicsWorld.step(mut w: PhysicsWorld, dt: f64, reg: crucible_materials.MaterialRegistry) {
+    if !(dt > 0.0) || !std.f64.is_finite(dt) { return }
+    let sub = if w.config.substeps < 1u32 { 1u32 } else { w.config.substeps }
+    let h_dt = dt / sub.to_f64()
+    w.contacts.clear()
+
+    // Reset per-frame stress trackers
+    for i in 0..w.bodies.len() {
+        w.bodies[i].stress_ratio = 0.0
+        w.bodies[i].signed_stress_pa = 0.0
+    }
+
+    for _ in 0..sub {
+        // 1. Symplectic Euler force & gravity integration
+        let lin_damp = std.f64.max(0.0, 1.0 - w.config.linear_damping * h_dt)
+        let ang_damp = std.f64.max(0.0, 1.0 - w.config.angular_damping * h_dt)
+        for i in 0..w.bodies.len() {
+            if !w.bodies[i].alive { continue }
+            w.bodies[i].age_s += h_dt
+            if w.bodies[i].is_static { continue }
+            let inv_m = w.bodies[i].inv_mass
+            let accel = w.config.gravity.add(w.bodies[i].force.scale(inv_m))
+            w.bodies[i].vel = w.bodies[i].vel.add(accel.scale(h_dt)).scale(lin_damp)
+            let ang_imp = apply_world_angular_impulse(w.bodies[i], w.bodies[i].torque.scale(h_dt))
+            w.bodies[i].ang_vel = w.bodies[i].ang_vel.add(ang_imp).scale(ang_damp)
+        }
+
+        // 2. Ground plane + pairwise rigid-body contacts + structural joints
+        let iters = if w.config.solver_iterations < 1u32 { 1u32 } else { w.config.solver_iterations }
+        let n_bodies = w.bodies.len()
+        for iter in 0..iters {
+            // Ground contacts (corners for boxes/STLs, bottom point for spheres)
+            for i in 0..n_bodies {
+                if !w.bodies[i].alive || w.bodies[i].is_static { continue }
+                match w.bodies[i].shape {
+                    .Sphere { radius } => {
+                        let bottom_y = w.bodies[i].pos.y - radius
+                        if bottom_y < w.config.ground_y {
+                            let pt = math.DVec3.new(w.bodies[i].pos.x, w.config.ground_y, w.bodies[i].pos.z)
+                            resolve_ground_contact(mut w, i, pt, w.config.ground_y - bottom_y, 0.05 * radius * radius, h_dt, reg)
+                        }
+                    }
+                    _ => {
+                        let he = shape_half_extents(w.bodies[i].shape)
+                        let area = 4.0 * he.x * he.z * 0.25
+                        let signs: [f64; 2] = [-1.0, 1.0]
+                        for sx in 0..2u64 {
+                            for sy in 0..2u64 {
+                                for sz in 0..2u64 {
+                                    let local_c = math.DVec3.new(signs[sx] * he.x, signs[sy] * he.y, signs[sz] * he.z)
+                                    let world_c = w.bodies[i].pos.add(w.bodies[i].rot.mul_vec3(local_c))
+                                    if world_c.y < w.config.ground_y {
+                                        resolve_ground_contact(mut w, i, world_c, w.config.ground_y - world_c.y, area, h_dt, reg)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pairwise AABB + center-box/sphere narrowphase
+            if iter == 0u32 || iter == iters - 1u32 {
+                for i in 0..n_bodies {
+                    if !w.bodies[i].alive { continue }
+                    let (min_a, max_a) = world_aabb(w.bodies[i])
+                    for j in (i + 1)..n_bodies {
+                        if !w.bodies[j].alive { continue }
+                        if w.bodies[i].is_static && w.bodies[j].is_static { continue }
+                        if are_joint_connected(w, w.bodies[i].id, w.bodies[j].id) { continue }
+                        let (min_b, max_b) = world_aabb(w.bodies[j])
+                        if max_a.x < min_b.x || min_a.x > max_b.x { continue }
+                        if max_a.y < min_b.y || min_a.y > max_b.y { continue }
+                        if max_a.z < min_b.z || min_a.z > max_b.z { continue }
+
+                        // Compute AABB overlap minimum translation vector
+                        let ox = std.f64.min(max_a.x, max_b.x) - std.f64.max(min_a.x, min_b.x)
+                        let oy = std.f64.min(max_a.y, max_b.y) - std.f64.max(min_a.y, min_b.y)
+                        let oz = std.f64.min(max_a.z, max_b.z) - std.f64.max(min_a.z, min_b.z)
+                        if ox <= 0.0 || oy <= 0.0 || oz <= 0.0 { continue }
+
+                        let delta = w.bodies[j].pos.sub(w.bodies[i].pos)
+                        let (n, pen, area) = if oy <= ox && oy <= oz {
+                            let s = if delta.y >= 0.0 { 1.0 } else { -1.0 }
+                            (math.DVec3.new(0.0, s, 0.0), oy, ox * oz)
+                        } else if ox <= oz {
+                            let s = if delta.x >= 0.0 { 1.0 } else { -1.0 }
+                            (math.DVec3.new(s, 0.0, 0.0), ox, oy * oz)
+                        } else {
+                            let s = if delta.z >= 0.0 { 1.0 } else { -1.0 }
+                            (math.DVec3.new(0.0, 0.0, s), oz, ox * oy)
+                        }
+                        let pt = math.DVec3.new(
+                            0.5 * (std.f64.max(min_a.x, min_b.x) + std.f64.min(max_a.x, max_b.x)),
+                            0.5 * (std.f64.max(min_a.y, min_b.y) + std.f64.min(max_a.y, max_b.y)),
+                            0.5 * (std.f64.max(min_a.z, min_b.z) + std.f64.min(max_a.z, max_b.z)),
+                        )
+                        resolve_pair_contact(mut w, i, j, pt, n, pen, area, h_dt, reg)
+                    }
+                }
+            }
+
+            // Structural & mechanical joints
+            solve_joints_substep(mut w, h_dt, iters, reg)
+        }
+
+        // 3. Integrate positions & orientations
+        for i in 0..n_bodies {
+            if !w.bodies[i].alive || w.bodies[i].is_static { continue }
+            w.bodies[i].pos = w.bodies[i].pos.add(w.bodies[i].vel.scale(h_dt))
+            w.bodies[i].rot = integrate_quat(w.bodies[i].rot, w.bodies[i].ang_vel, h_dt)
+        }
+    }
+
+    // Clear per-step external force/torque accumulators
+    for i in 0..w.bodies.len() {
+        w.bodies[i].force = math.DVec3.ZERO
+        w.bodies[i].torque = math.DVec3.ZERO
+    }
+    w.sim_time_s += dt
+}

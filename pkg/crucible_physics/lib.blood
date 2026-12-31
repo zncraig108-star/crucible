@@ -1,9 +1,457 @@
+/// 6-DOF Rigid-Body Dynamics, Breakable Structural Joints (Tension/Compression/Shear),
+/// Contact Manifolds, and Dynamic Fracture with Debris Budgeting.
 namespace crucible_physics
 
-pub fn greet() -> str {
-    "hello from crucible_physics\n"
+/// Geometric collision/render shape of a rigid body.
+@derive(Copy)
+pub enum ShapeKind {
+    Box { half: math.DVec3 }
+    Sphere { radius: f64 }
+    Cylinder { radius: f64, half_height: f64 }
+    StlMesh { half: math.DVec3, stl_index: u32 }
 }
 
-test "greets" {
-    assert greet() == "hello from crucible_physics\n"
+/// Computes solid volume (m^3) for a primitive shape.
+pub fn shape_volume(s: ShapeKind) -> f64 {
+    match s {
+        .Box { half } => 8.0 * half.x * half.y * half.z
+        .Sphere { radius } => (4.0 / 3.0) * 3.141592653589793 * radius * radius * radius
+        .Cylinder { radius, half_height } => 3.141592653589793 * radius * radius * (2.0 * half_height)
+        .StlMesh { half, .. } => 8.0 * half.x * half.y * half.z
+    }
+}
+
+/// Computes approximate exterior surface area (m^2) for thermal convection & radiation.
+pub fn shape_surface_area(s: ShapeKind) -> f64 {
+    match s {
+        .Box { half } => 8.0 * (half.x * half.y + half.y * half.z + half.z * half.x)
+        .Sphere { radius } => 4.0 * 3.141592653589793 * radius * radius
+        .Cylinder { radius, half_height } => 2.0 * 3.141592653589793 * radius * (radius + 2.0 * half_height)
+        .StlMesh { half, .. } => 8.0 * (half.x * half.y + half.y * half.z + half.z * half.x)
+    }
+}
+
+/// Bounding half-extents in local coordinates.
+pub fn shape_half_extents(s: ShapeKind) -> math.DVec3 {
+    match s {
+        .Box { half } => half
+        .Sphere { radius } => math.DVec3.splat(radius)
+        .Cylinder { radius, half_height } => math.DVec3.new(radius, half_height, radius)
+        .StlMesh { half, .. } => half
+    }
+}
+
+/// Diagonal inertia tensor in local principal frame for a primitive shape.
+pub fn shape_inertia_diag(s: ShapeKind, mass: f64) -> math.DVec3 {
+    match s {
+        .Box { half } => {
+            let sx = 2.0 * half.x
+            let sy = 2.0 * half.y
+            let sz = 2.0 * half.z
+            math.DVec3.new(
+                mass * (sy * sy + sz * sz) / 12.0,
+                mass * (sx * sx + sz * sz) / 12.0,
+                mass * (sx * sx + sy * sy) / 12.0,
+            )
+        }
+        .Sphere { radius } => math.DVec3.splat(0.4 * mass * radius * radius)
+        .Cylinder { radius, half_height } => {
+            let h = 2.0 * half_height
+            let iy = 0.5 * mass * radius * radius
+            let ix = mass * (3.0 * radius * radius + h * h) / 12.0
+            math.DVec3.new(ix, iy, ix)
+        }
+        .StlMesh { half, .. } => {
+            let sx = 2.0 * half.x
+            let sy = 2.0 * half.y
+            let sz = 2.0 * half.z
+            math.DVec3.new(
+                mass * (sy * sy + sz * sz) / 12.0,
+                mass * (sx * sx + sz * sz) / 12.0,
+                mass * (sx * sx + sy * sy) / 12.0,
+            )
+        }
+    }
+}
+
+/// Physical 6-DOF rigid body coupled to thermal, electrical, stress, and fracture state.
+pub struct RigidBody {
+    pub id: u32
+    pub label: str
+    pub material_id: u32
+    pub shape: ShapeKind
+    pub pos: math.DVec3
+    pub rot: math.DQuat
+    pub vel: math.DVec3
+    pub ang_vel: math.DVec3
+    pub force: math.DVec3
+    pub torque: math.DVec3
+    pub mass: f64
+    pub inv_mass: f64
+    pub inertia_local: math.DVec3
+    pub inv_inertia_local: math.DVec3
+    pub surface_area_m2: f64
+    pub temp_k: f64
+    pub voltage_v: f64
+    pub current_a: f64
+    pub stress_ratio: f64
+    pub signed_stress_pa: f64 // positive = tension, negative = compression
+    pub melt_fraction: f64
+    pub is_static: bool
+    pub is_debris: bool
+    pub alive: bool
+    pub fracture_gen: u32
+    pub age_s: f64
+    pub stl_part_idx: i32
+}
+
+/// Joint behavior types.
+@derive(Copy)
+pub enum JointKind {
+    /// Structural mortar / weld / bolted bond tracking axial tension, compression, and shear.
+    WeldMortar {
+        bond_material_id: u32
+        area_m2: f64
+        stiffness: f64
+        initial_rel_rot: math.DQuat
+    }
+    /// Revolute axle hinge (drone motor shafts, trebuchet main axle, bridge pins, wheels).
+    HingeAxle {
+        axis_local: math.DVec3
+        motor_torque_nm: f64
+        damping: f64
+        break_force_n: f64
+    }
+    /// Unilateral tension-only cable or rope (suspension bridges, trebuchet sling).
+    CableRope {
+        rest_length: f64
+        stiffness: f64
+        break_force_n: f64
+    }
+}
+
+/// Active structural or mechanical joint connecting two bodies.
+pub struct StructuralJoint {
+    pub id: u32
+    pub body_a: u32
+    pub body_b: u32
+    pub local_anchor_a: math.DVec3
+    pub local_anchor_b: math.DVec3
+    pub kind: JointKind
+    pub intact: bool
+    pub axial_stress_pa: f64
+    pub shear_stress_pa: f64
+    pub stress_ratio: f64
+}
+
+/// Contact event emitted every physics step (consumed by thermal/electrical conduction & shock blast).
+@derive(Copy)
+pub struct ContactEvent {
+    pub body_a: u32
+    pub body_b: u32 // u32.MAX = ground plane
+    pub point: math.DVec3
+    pub normal: math.DVec3
+    pub penetration: f64
+    pub contact_area_m2: f64
+    pub normal_impulse: f64
+    pub impact_energy_j: f64
+}
+
+pub const GROUND_BODY_ID: u32 = 4294967295u32
+
+/// Live-adjustable zero-restart simulation solver settings.
+@derive(Copy)
+pub struct PhysicsConfig {
+    pub gravity: math.DVec3
+    pub substeps: u32 = 4u32
+    pub solver_iterations: u32 = 10u32
+    pub max_debris: u32 = 128u32
+    pub ground_y: f64 = 0.0
+    pub ground_material_id: u32 = crucible_materials.MAT_GRANITE
+    pub linear_damping: f64 = 0.015
+    pub angular_damping: f64 = 0.03
+}
+
+pub fn PhysicsConfig.earth() -> PhysicsConfig {
+    PhysicsConfig {
+        gravity: math.DVec3.new(0.0, -9.80665, 0.0)
+        substeps: 4u32
+        solver_iterations: 10u32
+        max_debris: 128u32
+        ground_y: 0.0
+        ground_material_id: crucible_materials.MAT_GRANITE
+        linear_damping: 0.015
+        angular_damping: 0.03
+    }
+}
+
+/// Complete rigid-body & structural physics world.
+pub struct PhysicsWorld {
+    pub bodies: Vec<RigidBody>
+    pub joints: Vec<StructuralJoint>
+    pub stl_parts: Vec<crucible_stl.IngestedStlPart>
+    pub contacts: Vec<ContactEvent>
+    pub config: PhysicsConfig
+    pub sim_time_s: f64
+    pub total_fractures: u64
+    pub active_debris_count: u32
+}
+
+pub fn PhysicsWorld.new(config: PhysicsConfig) -> PhysicsWorld {
+    PhysicsWorld {
+        bodies: []
+        joints: []
+        stl_parts: []
+        contacts: []
+        config
+        sim_time_s: 0.0
+        total_fractures: 0u64
+        active_debris_count: 0u32
+    }
+}
+
+/// Spawns a primitive rigid body with exact mass & inertia computed from `MaterialRegistry`.
+pub fn PhysicsWorld.spawn_body(
+    mut w: PhysicsWorld,
+    label: str,
+    material_id: u32,
+    shape: ShapeKind,
+    pos: math.DVec3,
+    rot: math.DQuat,
+    is_static: bool,
+    reg: crucible_materials.MaterialRegistry
+) -> u32 {
+    let density = match reg.get_props(material_id) {
+        .Some(p) => p.density
+        .None => 1000.0
+    }
+    let vol = std.f64.max(shape_volume(shape), 1.0e-9)
+    let mass = std.f64.max(density * vol, 1.0e-6)
+    let inertia = shape_inertia_diag(shape, mass)
+    let inv_mass = if is_static { 0.0 } else { 1.0 / mass }
+    let inv_inertia = if is_static {
+        math.DVec3.ZERO
+    } else {
+        math.DVec3.new(
+            1.0 / std.f64.max(inertia.x, 1.0e-9),
+            1.0 / std.f64.max(inertia.y, 1.0e-9),
+            1.0 / std.f64.max(inertia.z, 1.0e-9),
+        )
+    }
+    let id = w.bodies.len().to_u32()
+    w.bodies.push(RigidBody {
+        id
+        label: label.clone()
+        material_id
+        shape
+        pos
+        rot
+        vel: math.DVec3.ZERO
+        ang_vel: math.DVec3.ZERO
+        force: math.DVec3.ZERO
+        torque: math.DVec3.ZERO
+        mass
+        inv_mass
+        inertia_local: inertia
+        inv_inertia_local: inv_inertia
+        surface_area_m2: shape_surface_area(shape)
+        temp_k: crucible_materials.T_REF_K
+        voltage_v: 0.0
+        current_a: 0.0
+        stress_ratio: 0.0
+        signed_stress_pa: 0.0
+        melt_fraction: 0.0
+        is_static
+        is_debris: false
+        alive: true
+        fracture_gen: 0u32
+        age_s: 0.0
+        stl_part_idx: -1i32
+    })
+    id
+}
+
+/// Spawns an ingested STL part directly as a full multi-physics rigid body with exact inertia.
+pub fn PhysicsWorld.spawn_stl_part(
+    mut w: PhysicsWorld,
+    label: str,
+    move part: crucible_stl.IngestedStlPart,
+    pos: math.DVec3,
+    rot: math.DQuat,
+    is_static: bool
+) -> u32 {
+    let stl_idx = w.stl_parts.len().to_u32()
+    let mat_id = part.material_id
+    let half = part.half_extents
+    let mass = std.f64.max(part.mass_props.mass_kg, 1.0e-6)
+    let inertia = part.mass_props.inertia_diag
+    let inv_mass = if is_static { 0.0 } else { 1.0 / mass }
+    let inv_inertia = if is_static {
+        math.DVec3.ZERO
+    } else {
+        math.DVec3.new(
+            1.0 / std.f64.max(inertia.x, 1.0e-9),
+            1.0 / std.f64.max(inertia.y, 1.0e-9),
+            1.0 / std.f64.max(inertia.z, 1.0e-9),
+        )
+    }
+    let area: f64 = 0.0
+    for i in 0..part.cell_grid.cells.len() {
+        area += part.cell_grid.cells[i].surface_area_m2
+    }
+    if area < 1.0e-6 { area = shape_surface_area(.Box { half }) }
+
+    w.stl_parts.push(move part)
+    let id = w.bodies.len().to_u32()
+    w.bodies.push(RigidBody {
+        id
+        label: label.clone()
+        material_id: mat_id
+        shape: .StlMesh { half, stl_index: stl_idx }
+        pos
+        rot
+        vel: math.DVec3.ZERO
+        ang_vel: math.DVec3.ZERO
+        force: math.DVec3.ZERO
+        torque: math.DVec3.ZERO
+        mass
+        inv_mass
+        inertia_local: inertia
+        inv_inertia_local: inv_inertia
+        surface_area_m2: area
+        temp_k: crucible_materials.T_REF_K
+        voltage_v: 0.0
+        current_a: 0.0
+        stress_ratio: 0.0
+        signed_stress_pa: 0.0
+        melt_fraction: 0.0
+        is_static
+        is_debris: false
+        alive: true
+        fracture_gen: 0u32
+        age_s: 0.0
+        stl_part_idx: stl_idx.to_i32()
+    })
+    id
+}
+
+/// Adds a breakable structural weld/mortar joint between two bodies at world point `world_anchor`.
+pub fn PhysicsWorld.add_weld_joint(
+    mut w: PhysicsWorld,
+    body_a: u32,
+    body_b: u32,
+    world_anchor: math.DVec3,
+    bond_material_id: u32,
+    area_m2: f64
+) -> u32 {
+    let ia = body_a.to_u64()
+    let ib = body_b.to_u64()
+    let la = w.bodies[ia].rot.conjugate().mul_vec3(world_anchor.sub(w.bodies[ia].pos))
+    let lb = w.bodies[ib].rot.conjugate().mul_vec3(world_anchor.sub(w.bodies[ib].pos))
+    let rel_rot = w.bodies[ia].rot.conjugate().mul(w.bodies[ib].rot)
+    let jid = w.joints.len().to_u32()
+    w.joints.push(StructuralJoint {
+        id: jid
+        body_a
+        body_b
+        local_anchor_a: la
+        local_anchor_b: lb
+        kind: .WeldMortar {
+            bond_material_id
+            area_m2: std.f64.max(area_m2, 1.0e-6)
+            stiffness: 0.85
+            initial_rel_rot: rel_rot
+        }
+        intact: true
+        axial_stress_pa: 0.0
+        shear_stress_pa: 0.0
+        stress_ratio: 0.0
+    })
+    jid
+}
+
+/// Adds a revolute hinge/axle joint (for motors, trebuchets, wheels, bridge pins).
+pub fn PhysicsWorld.add_hinge_joint(
+    mut w: PhysicsWorld,
+    body_a: u32,
+    body_b: u32,
+    world_anchor: math.DVec3,
+    axis_world: math.DVec3,
+    damping: f64,
+    break_force_n: f64
+) -> u32 {
+    let ia = body_a.to_u64()
+    let ib = body_b.to_u64()
+    let la = w.bodies[ia].rot.conjugate().mul_vec3(world_anchor.sub(w.bodies[ia].pos))
+    let lb = w.bodies[ib].rot.conjugate().mul_vec3(world_anchor.sub(w.bodies[ib].pos))
+    let axis_local = w.bodies[ia].rot.conjugate().mul_vec3(axis_world.normalize_or_zero())
+    let jid = w.joints.len().to_u32()
+    w.joints.push(StructuralJoint {
+        id: jid
+        body_a
+        body_b
+        local_anchor_a: la
+        local_anchor_b: lb
+        kind: .HingeAxle { axis_local, motor_torque_nm: 0.0, damping, break_force_n }
+        intact: true
+        axial_stress_pa: 0.0
+        shear_stress_pa: 0.0
+        stress_ratio: 0.0
+    })
+    jid
+}
+
+/// Adds a unilateral tension-only cable/rope joint.
+pub fn PhysicsWorld.add_cable_joint(
+    mut w: PhysicsWorld,
+    body_a: u32,
+    body_b: u32,
+    world_a: math.DVec3,
+    world_b: math.DVec3,
+    rest_length: f64,
+    stiffness: f64,
+    break_force_n: f64
+) -> u32 {
+    let ia = body_a.to_u64()
+    let ib = body_b.to_u64()
+    let la = w.bodies[ia].rot.conjugate().mul_vec3(world_a.sub(w.bodies[ia].pos))
+    let lb = w.bodies[ib].rot.conjugate().mul_vec3(world_b.sub(w.bodies[ib].pos))
+    let jid = w.joints.len().to_u32()
+    w.joints.push(StructuralJoint {
+        id: jid
+        body_a
+        body_b
+        local_anchor_a: la
+        local_anchor_b: lb
+        kind: .CableRope { rest_length, stiffness, break_force_n }
+        intact: true
+        axial_stress_pa: 0.0
+        shear_stress_pa: 0.0
+        stress_ratio: 0.0
+    })
+    jid
+}
+
+/// Applies an external world-space force at a world-space point (adds force and r x F torque).
+pub fn PhysicsWorld.apply_force_at_point(mut w: PhysicsWorld, body_id: u32, force: math.DVec3, world_pt: math.DVec3) {
+    let idx = body_id.to_u64()
+    if idx >= w.bodies.len() || !w.bodies[idx].alive || w.bodies[idx].is_static { return }
+    let r = world_pt.sub(w.bodies[idx].pos)
+    w.bodies[idx].force = w.bodies[idx].force.add(force)
+    w.bodies[idx].torque = w.bodies[idx].torque.add(r.cross(force))
+}
+
+/// Applies an instantaneous world-space impulse at a world-space point (used by blasts & impacts).
+pub fn PhysicsWorld.apply_impulse_at_point(mut w: PhysicsWorld, body_id: u32, impulse: math.DVec3, world_pt: math.DVec3) {
+    let idx = body_id.to_u64()
+    if idx >= w.bodies.len() || !w.bodies[idx].alive || w.bodies[idx].is_static { return }
+    let inv_m = w.bodies[idx].inv_mass
+    w.bodies[idx].vel = w.bodies[idx].vel.add(impulse.scale(inv_m))
+    let r = world_pt.sub(w.bodies[idx].pos)
+    let ang_imp = r.cross(impulse)
+    let local_imp = w.bodies[idx].rot.conjugate().mul_vec3(ang_imp)
+    let inv_i = w.bodies[idx].inv_inertia_local
+    let d_omega_local = math.DVec3.new(local_imp.x * inv_i.x, local_imp.y * inv_i.y, local_imp.z * inv_i.z)
+    let d_omega_world = w.bodies[idx].rot.mul_vec3(d_omega_local)
+    w.bodies[idx].ang_vel = w.bodies[idx].ang_vel.add(d_omega_world)
 }
