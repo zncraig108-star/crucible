@@ -1,0 +1,287 @@
+name: Release Crucible (Windows & Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for manual builds (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.29"
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+  LLVM_WIN64_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+  BLOOD_WIN_DIRECT_LLD: "1"
+
+jobs:
+  build-windows:
+    name: Build Windows x86-64 Portable (.zip)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout Crucible
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "${{ inputs.version }}" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "v0.1.0" }
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "RELEASE_VERSION=$ver"
+
+      - name: Add Windows Defender exclusions for build directories
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\blood-ci-tools", (Join-Path $env:LOCALAPPDATA "blood"))) {
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
+          }
+
+      - name: Locate MSVC & Windows 11 SDK (vswhere + Enter-VsDevShell amd64)
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio installation with VC.Tools.x86.x64 found." }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+      - name: Cache LLVM ${{ env.LLVM_VERSION }}
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-${{ env.LLVM_WIN64_SHA256 }}
+
+      - name: Provision LLVM ${{ env.LLVM_VERSION }} (clang, lld-link, LLVM-C.dll)
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION)" }
+            $actualSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) {
+              Remove-Item -LiteralPath $archive -Force
+              throw "LLVM SHA-256 mismatch: expected $($env:LLVM_WIN64_SHA256), got $actualSha"
+            }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $archive" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          $bloodRoot = "C:\blood-ci-tools\blood-$($env:BLOOD_VERSION)"
+          $installer = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
+          curl.exe -fsSL --retry 3 -o $installer "https://raw.githubusercontent.com/anomalyco/blood/v$($env:BLOOD_VERSION)/tools/install/install.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood installer" }
+          & pwsh -NoProfile -File $installer -Version $env:BLOOD_VERSION -InstallRoot $bloodRoot -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "Blood installer failed ($LASTEXITCODE)" }
+          $bloodBin = Join-Path $bloodRoot "bin"
+          $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Fetch Blood packages and wgpu-native Windows archive
+        run: |
+          blood --version
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed ($LASTEXITCODE)" }
+
+          # Add wgpu_native.dll folder to PATH so native tests can load it
+          $searchRoots = @(
+            $env:BLOOD_PKG_CACHE,
+            (Join-Path $env:LOCALAPPDATA "blood"),
+            (Join-Path $env:APPDATA "blood"),
+            (Join-Path $env:USERPROFILE ".blood"),
+            (Join-Path $env:USERPROFILE ".cache\blood")
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_) }
+
+          $wgpuDll = $null
+          foreach ($root in $searchRoots) {
+            $hit = Get-ChildItem -Path $root -Filter "wgpu_native.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $hit) { $wgpuDll = $hit.FullName; break }
+          }
+          if ($null -eq $wgpuDll) { throw "wgpu_native.dll not found after blood pkg fetch" }
+          Write-Host "Found wgpu_native.dll at: $wgpuDll"
+          (Split-Path -Parent $wgpuDll) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "WGPU_DLL_PATH=$wgpuDll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Check & run Crucible test suite on Windows
+        run: |
+          blood check
+          if ($LASTEXITCODE -ne 0) { throw "blood check failed ($LASTEXITCODE)" }
+          blood test --all-reaching --engine native
+          if ($LASTEXITCODE -ne 0) { throw "blood test failed ($LASTEXITCODE)" }
+
+      - name: Package portable Windows x86-64 ZIP & smoke-test
+        run: |
+          pwsh -NoProfile -File scripts/package_windows.ps1 -Version $env:RELEASE_VERSION -WgpuDllPath $env:WGPU_DLL_PATH
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crucible-windows-x86_64
+          path: dist/crucible-*-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux x86-64 Portable (.tar.gz)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Crucible
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        run: |
+          ver="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            ver="${{ inputs.version }}"
+          fi
+          ver="${ver:-v0.1.0}"
+          echo "RELEASE_VERSION=${ver}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${ver}"
+
+      - name: Install Linux Clang 19 & GPU/UI headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 mesa-vulkan-drivers libvulkan-dev \
+            libwayland-dev libxcb1-dev libxkbcommon-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig1-dev unzip curl
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}" --strip-components=1
+          ln -sf "$HOME/.blood/toolchains/v${BLOOD_VERSION}/bin/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages, check, and run tests
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          WGPU_SO="$(find "$HOME/.cache" "$HOME/.blood" -name 'libwgpu_native.so' 2>/dev/null | head -n 1)"
+          WGPU_PREFIX="$(dirname "$(dirname "$WGPU_SO")")"
+          sudo cp -R "${WGPU_PREFIX}/include/." /usr/local/include/
+          sudo cp -R "${WGPU_PREFIX}/lib/." /usr/local/lib/
+          sudo ldconfig
+          export BLOOD_CC=clang-19
+          blood check
+          blood test --all-reaching --engine native
+
+      - name: Package portable Linux x86-64 tarball & smoke-test
+        run: |
+          set -euo pipefail
+          ./scripts/package_linux.sh "${RELEASE_VERSION}"
+          mkdir -p /tmp/verify-linux
+          tar -C /tmp/verify-linux -xzf "dist/crucible-${RELEASE_VERSION}-linux-x86_64.tar.gz"
+          env -u LD_LIBRARY_PATH "/tmp/verify-linux/crucible-${RELEASE_VERSION}-linux-x86_64/run.sh" \
+            --sim-bench --mode blast_range --steps 80 --detonate
+          env -u LD_LIBRARY_PATH "/tmp/verify-linux/crucible-${RELEASE_VERSION}-linux-x86_64/run.sh" \
+            --headless-render /tmp/verify-linux/frame.png --frames 2 --mode blast_range --steps 40 --detonate
+          ls -lh /tmp/verify-linux/frame.png
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crucible-linux-x86_64
+          path: dist/crucible-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum crucible-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/release-notes.md << EOF
+          ## Crucible ${TAG} — Portable Downloads
+
+          **Crucible** is a 3D multi-physics engineering simulator written in [Blood](https://github.com/anomalyco/blood) with 64 SI materials, Binary/ASCII STL import, coupled 2D/3D PCB & MNA circuit simulation, BEM aerodynamics + energetics, 7 Proving Ground modes, live zero-restart settings, and 13 mathematically generated HD PBR surfaces (**0 KB disk textures**).
+
+          ### Windows x86-64 (Recommended)
+          1. Download **\`crucible-${TAG}-windows-x86_64.zip\`** below.
+          2. Extract the entire ZIP folder (keep \`crucible.exe\` and \`wgpu_native.dll\` together).
+          3. Double-click **\`crucible.exe\`** or **\`Run Crucible.bat\`** (or \`Run Blast Range (Drone + C4).bat\` / \`Run Circuit Foundry (PCB Lab).bat\`).
+             - *Note: Because this is an unsigned open-source build, Windows SmartScreen may ask for confirmation — click **More info -> Run anyway**.*
+
+          ### Linux x86-64
+          1. Download **\`crucible-${TAG}-linux-x86_64.tar.gz\`** below.
+          2. Extract and run:
+             \`\`\`bash
+             tar -xzf crucible-${TAG}-linux-x86_64.tar.gz
+             cd crucible-${TAG}-linux-x86_64
+             ./run.sh
+             \`\`\`
+
+          ### Checksums
+          See \`SHA256SUMS.txt\` attached to this release.
+          EOF
+
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* -R "$REPO" --clobber
+            gh release edit "$TAG" -R "$REPO" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" release-assets/* -R "$REPO" \
+              --title "Crucible ${TAG}" \
+              --notes-file /tmp/release-notes.md
+          fi

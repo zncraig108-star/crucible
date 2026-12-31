@@ -1,6 +1,13 @@
 Package {
     name: "crucible"
+    version: "0.1.0"
     entry: "crucible.main"
+    windows: Windows {
+        product: "Crucible"
+        description: "3D Multi-Physics Engineering Simulator"
+        company: "Crucible"
+        copyright: "MIT License"
+    }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "math", source: .Blood }

@@ -6,6 +6,23 @@ Crucible simulates real-world mechanical, structural, thermal, electrical, aerod
 
 ---
 
+## Download & Run (No Build Required)
+
+Download the latest portable release from **[GitHub Releases](https://github.com/zncraig108-star/crucible/releases/latest)** (~4–5 MB compressed, 0 KB disk textures):
+
+- **Windows x86-64 (`.zip`):**
+  1. Download `crucible-v0.1.0-windows-x86_64.zip` and extract the entire folder (keep `crucible.exe` and `wgpu_native.dll` together).
+  2. Double-click `crucible.exe` or `Run Crucible.bat` (also includes `Run Blast Range (Drone + C4).bat` and `Run Circuit Foundry (PCB Lab).bat`).
+  3. *If Windows SmartScreen warns about an unsigned open-source build, click **More info → Run anyway**.*
+- **Linux x86-64 (`.tar.gz`):**
+  ```sh
+  tar -xzf crucible-v0.1.0-linux-x86_64.tar.gz
+  cd crucible-v0.1.0-linux-x86_64
+  ./run.sh
+  ```
+
+---
+
 ## Highlights
 
 - **100% Mathematical Procedural HD PBR Graphics (0 KB of Disk Textures):** Analytical triplanar WGSL shaders (`wgpu-native` v29) generate infinite-resolution surfaces — brushed steel/copper anisotropy, running-bond brick & lime mortar, granite veining, concrete aggregate, concentric wood grain, 2×2 carbon-fiber twill, FR-4 woven fiberglass & copper traces — with finite-difference micro-normal bump mapping, PCF soft shadows, sky dome + IBL, contact AO, blackbody thermal incandescence, HDR ACES bloom, and 7 scientific diagnostic overlays.
