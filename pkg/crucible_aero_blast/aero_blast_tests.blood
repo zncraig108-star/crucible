@@ -1,0 +1,73 @@
+namespace crucible_aero_blast
+
+test "BEM quadcopter rotors lift a realistic carbon drone cleanly off the ground" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let w = crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
+    // Carbon quad frame ~0.86 kg (realistic 6mm carbon plate equivalent)
+    let drone = w.spawn_body("quad", crucible_materials.MAT_CARBON_FIBER, .Box { half: math.DVec3.new(0.15, 0.003, 0.15) }, math.DVec3.new(0.0, 0.25, 0.0), math.DQuat.IDENTITY, false, reg)
+    let tf = crucible_thermo.ThermoField.new(crucible_thermo.ThermoConfig {})
+    let ab = AeroBlastWorld.new(WindConfig { base_wind: math.DVec3.ZERO, gust_amplitude: 0.0, enabled: true })
+
+    let arm = 0.14
+    let r0 = ab.add_rotor(drone, math.DVec3.new(-arm, 0.02, -arm), 0.075, 1.0)
+    let r1 = ab.add_rotor(drone, math.DVec3.new(arm, 0.02, -arm), 0.075, -1.0)
+    let r2 = ab.add_rotor(drone, math.DVec3.new(-arm, 0.02, arm), 0.075, -1.0)
+    let r3 = ab.add_rotor(drone, math.DVec3.new(arm, 0.02, arm), 0.075, 1.0)
+
+    // Spin 4x 6-inch props at 15,000 RPM
+    ab.rotors[r0.to_u64()].rpm = 15000.0
+    ab.rotors[r1.to_u64()].rpm = 15000.0
+    ab.rotors[r2.to_u64()].rpm = 15000.0
+    ab.rotors[r3.to_u64()].rpm = 15000.0
+
+    for _ in 0..40u64 {
+        ab.step(mut w, mut tf, 0.02, reg)
+        w.step(0.02, reg)
+    }
+    // Drone must have climbed significantly above starting height 0.25 m
+    assert w.bodies[drone.to_u64()].pos.y > 1.2
+    assert ab.rotors[0].last_thrust_n > 2.0
+}
+
+test "strong crosswind exerts measurable aerodynamic drag force on exposed body" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let cfg = crucible_physics.PhysicsConfig.earth()
+    cfg.gravity = math.DVec3.ZERO
+    let w = crucible_physics.PhysicsWorld.new(cfg)
+    let b = w.spawn_body("panel", crucible_materials.MAT_BALSA, .Box { half: math.DVec3.new(0.05, 0.5, 0.5) }, math.DVec3.new(0.0, 2.0, 0.0), math.DQuat.IDENTITY, false, reg)
+    let tf = crucible_thermo.ThermoField.new(crucible_thermo.ThermoConfig {})
+    let ab = AeroBlastWorld.new(WindConfig { base_wind: math.DVec3.new(25.0, 0.0, 0.0), gust_amplitude: 0.0, enabled: true })
+
+    for _ in 0..30u64 {
+        ab.step(mut w, mut tf, 0.02, reg)
+        w.step(0.02, reg)
+    }
+    assert w.bodies[b.to_u64()].pos.x > 0.5
+    assert w.bodies[b.to_u64()].vel.x > 1.5
+}
+
+test "C4 detonation breaches mortared clay brick wall, fractures bricks, and spawns shockwave + particles" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let w = crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
+    // Build a 3-brick mortared wall at x = 0.8 m
+    let b0 = w.spawn_body("brick0", crucible_materials.MAT_CLAY_BRICK, .Box { half: math.DVec3.new(0.15, 0.15, 0.3) }, math.DVec3.new(0.8, 0.15, 0.0), math.DQuat.IDENTITY, false, reg)
+    let b1 = w.spawn_body("brick1", crucible_materials.MAT_CLAY_BRICK, .Box { half: math.DVec3.new(0.15, 0.15, 0.3) }, math.DVec3.new(0.8, 0.45, 0.0), math.DQuat.IDENTITY, false, reg)
+    let b2 = w.spawn_body("brick2", crucible_materials.MAT_CLAY_BRICK, .Box { half: math.DVec3.new(0.15, 0.15, 0.3) }, math.DVec3.new(0.8, 0.75, 0.0), math.DQuat.IDENTITY, false, reg)
+    let _ = w.add_weld_joint(b0, b1, math.DVec3.new(0.8, 0.30, 0.0), crucible_materials.MAT_LIME_MORTAR, 0.18)
+    let _ = w.add_weld_joint(b1, b2, math.DVec3.new(0.8, 0.60, 0.0), crucible_materials.MAT_LIME_MORTAR, 0.18)
+
+    // Place 0.5 kg C4 charge at x = 0.25 m, y = 0.45 m and heat past auto-ignition (488 K)
+    let c4 = w.spawn_body("c4_charge", crucible_materials.MAT_C4_RDX, .Box { half: math.DVec3.new(0.06, 0.04, 0.04) }, math.DVec3.new(0.25, 0.45, 0.0), math.DQuat.IDENTITY, false, reg)
+    w.bodies[c4.to_u64()].temp_k = 600.0
+
+    let tf = crucible_thermo.ThermoField.new(crucible_thermo.ThermoConfig {})
+    let ab = AeroBlastWorld.new(WindConfig.calm())
+    ab.step(mut w, mut tf, 0.01, reg)
+    w.step(0.01, reg)
+
+    assert ab.total_detonations == 1
+    assert !w.bodies[c4.to_u64()].alive
+    assert w.total_fractures >= 2
+    assert ab.waves.len() == 1
+    assert ab.particles.len() > 30
+}

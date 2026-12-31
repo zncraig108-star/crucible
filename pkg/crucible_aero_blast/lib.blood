@@ -1,9 +1,490 @@
+/// 3D Wind & Turbulence Field, Blade Element Momentum (BEM) Propeller Aerodynamics,
+/// Bluff-Body Drag, Energetic Detonation (Friedlander Overpressure), and Particle Plumes.
 namespace crucible_aero_blast
 
-pub fn greet() -> str {
-    "hello from crucible_aero_blast\n"
+/// Live-adjustable wind & atmosphere settings (zero-restart).
+@derive(Copy)
+pub struct WindConfig {
+    pub base_wind: math.DVec3
+    pub gust_amplitude: f64 = 2.5
+    pub turbulence_freq: f64 = 0.65
+    pub sea_level_density: f64 = 1.225 // kg / m^3
+    pub enabled: bool = true
 }
 
-test "greets" {
-    assert greet() == "hello from crucible_aero_blast\n"
+pub fn WindConfig.calm() -> WindConfig {
+    WindConfig {
+        base_wind: math.DVec3.new(1.5, 0.0, 0.4)
+        gust_amplitude: 1.2
+        turbulence_freq: 0.5
+        sea_level_density: 1.225
+        enabled: true
+    }
+}
+
+/// Physical propeller/rotor mounted to a rigid body (e.g. quadcopter drone arm).
+@derive(Copy)
+pub struct RotorProp {
+    pub body_id: u32
+    pub local_pos: math.DVec3
+    pub local_axis: math.DVec3
+    pub radius_m: f64
+    pub ct: f64           // thrust coefficient (~0.11 for 5-inch tri-blade prop)
+    pub cq: f64           // torque coefficient (~0.014)
+    pub spin_dir: f64     // +1.0 CW, -1.0 CCW
+    pub rpm: f64
+    pub last_thrust_n: f64
+    pub last_torque_nm: f64
+    pub downwash_m_s: f64
+}
+
+/// Expanding Friedlander blast shockwave shell.
+@derive(Copy)
+pub struct BlastWave {
+    pub origin: math.DVec3
+    pub tnt_equiv_kg: f64
+    pub radius_m: f64
+    pub max_radius_m: f64
+    pub peak_overpressure_pa: f64
+    pub age_s: f64
+    pub active: bool
+}
+
+/// Visual/physical particle kind rendered as HDR additive/alpha billboards in the 3D PBR viewport.
+pub const PARTICLE_FIREBALL: u32 = 0u32
+pub const PARTICLE_SMOKE: u32 = 1u32
+pub const PARTICLE_SPARK: u32 = 2u32
+pub const PARTICLE_SHOCKWAVE: u32 = 3u32
+pub const PARTICLE_AIRFLOW: u32 = 4u32
+
+@derive(Copy)
+pub struct SimParticle {
+    pub pos: math.DVec3
+    pub vel: math.DVec3
+    pub size_m: f32
+    pub age_s: f32
+    pub max_age_s: f32
+    pub kind: u32
+    pub temp_k: f32
+}
+
+/// Complete aerodynamics, wind, blast wave, and particle simulation state.
+pub struct AeroBlastWorld {
+    pub wind: WindConfig
+    pub rotors: Vec<RotorProp>
+    pub waves: Vec<BlastWave>
+    pub particles: Vec<SimParticle>
+    pub max_particles: u32
+    pub total_detonations: u64
+    pub rng_state: u64
+}
+
+pub fn AeroBlastWorld.new(wind: WindConfig) -> AeroBlastWorld {
+    AeroBlastWorld {
+        wind
+        rotors: []
+        waves: []
+        particles: []
+        max_particles: 512u32
+        total_detonations: 0u64
+        rng_state: 0x9E3779B97F4A7C15u64
+    }
+}
+
+pub fn AeroBlastWorld.add_rotor(
+    mut ab: AeroBlastWorld,
+    body_id: u32,
+    local_pos: math.DVec3,
+    radius_m: f64,
+    spin_dir: f64
+) -> u32 {
+    let id = ab.rotors.len().to_u32()
+    ab.rotors.push(RotorProp {
+        body_id
+        local_pos
+        local_axis: math.DVec3.Y
+        radius_m: std.f64.max(radius_m, 0.02)
+        ct: 0.115
+        cq: 0.015
+        spin_dir
+        rpm: 0.0
+        last_thrust_n: 0.0
+        last_torque_nm: 0.0
+        downwash_m_s: 0.0
+    })
+    id
+}
+
+/// Deterministic fast PRNG in [-1, 1] for sparks, smoke turbulence, and shrapnel spread.
+@overflow(wrap)
+priv fn next_rand_signed(mut ab: AeroBlastWorld) -> f64 {
+    let x = ab.rng_state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    ab.rng_state = x
+    let u = (x & 16777215u64).to_f64() / 16777215.0
+    u * 2.0 - 1.0
+}
+
+/// Samples air density (kg/m^3) with barometric altitude drop.
+pub fn air_density_at(cfg: WindConfig, altitude_m: f64) -> f64 {
+    let h = if altitude_m < 0.0 { 0.0 } else { altitude_m }
+    cfg.sea_level_density * std.f64.exp(-h / 8500.0)
+}
+
+/// Samples spatially and temporally varying 3D wind + turbulent gust velocity at `pos`.
+pub fn sample_wind(cfg: WindConfig, pos: math.DVec3, sim_time_s: f64) -> math.DVec3 {
+    if !cfg.enabled { return math.DVec3.ZERO }
+    let t = sim_time_s * cfg.turbulence_freq
+    let gx = std.f64.sin(t * 1.7 + pos.z * 0.18 + pos.y * 0.11) * std.f64.cos(t * 0.8 + pos.x * 0.12)
+    let gy = 0.25 * std.f64.sin(t * 2.1 + pos.x * 0.22)
+    let gz = std.f64.cos(t * 1.3 + pos.x * 0.16 - pos.z * 0.14)
+    cfg.base_wind.add(math.DVec3.new(gx, gy, gz).scale(cfg.gust_amplitude))
+}
+
+/// Spawns a particle while respecting the live-adjustable `max_particles` budget.
+pub fn AeroBlastWorld.emit_particle(mut ab: AeroBlastWorld, p: SimParticle) {
+    if ab.max_particles == 0u32 { return }
+    if ab.particles.len() < ab.max_particles.to_u64() {
+        ab.particles.push(p)
+    } else {
+        // Overwrite oldest slot
+        let oldest: u64 = 0
+        let best_ratio: f32 = -1.0
+        for i in 0..ab.particles.len() {
+            let r = ab.particles[i].age_s / std.f32.max(ab.particles[i].max_age_s, 0.01)
+            if r > best_ratio { best_ratio = r; oldest = i }
+        }
+        ab.particles[oldest] = p
+    }
+}
+
+/// Steps BEM propeller thrust/torque/ground-effect, rotor downwash, bluff-body wind drag,
+/// energetic detonations, Friedlander blast waves, and atmospheric particles.
+pub fn AeroBlastWorld.step(
+    mut ab: AeroBlastWorld,
+    mut world: crucible_physics.PhysicsWorld,
+    mut thermo: crucible_thermo.ThermoField,
+    dt: f64,
+    reg: crucible_materials.MaterialRegistry
+) {
+    if !(dt > 0.0) || !std.f64.is_finite(dt) { return }
+    let t_now = world.sim_time_s
+
+    // 1. Blade Element Momentum (BEM) propeller thrust, torque, ground effect & downwash
+    for ri in 0..ab.rotors.len() {
+        let bid = ab.rotors[ri].body_id
+        let bi = bid.to_u64()
+        if bi >= world.bodies.len() || !world.bodies[bi].alive { continue }
+        let rpm = std.f64.max(ab.rotors[ri].rpm, 0.0)
+        if rpm < 1.0 {
+            ab.rotors[ri].last_thrust_n = 0.0
+            ab.rotors[ri].last_torque_nm = 0.0
+            ab.rotors[ri].downwash_m_s = 0.0
+            continue
+        }
+        let n_rps = rpm / 60.0
+        let r = ab.rotors[ri].radius_m
+        let d = 2.0 * r
+        let rho = air_density_at(ab.wind, world.bodies[bi].pos.y)
+        let d4 = d * d * d * d
+        let d5 = d4 * d
+
+        // Ground effect boost when hovering within 2 rotor diameters of ground
+        let h_ground = std.f64.max(world.bodies[bi].pos.y - world.config.ground_y, r * 0.45)
+        let ge_term = r / (4.0 * h_ground)
+        let ge_factor = 1.0 / std.f64.max(0.75, 1.0 - ge_term * ge_term)
+
+        let thrust = ab.rotors[ri].ct * rho * n_rps * n_rps * d4 * ge_factor
+        let torque = ab.rotors[ri].cq * rho * n_rps * n_rps * d5
+        let disk_area = 3.141592653589793 * r * r
+        let downwash = std.f64.sqrt(thrust / std.f64.max(2.0 * rho * disk_area, 1.0e-5))
+
+        ab.rotors[ri].last_thrust_n = thrust
+        ab.rotors[ri].last_torque_nm = torque
+        ab.rotors[ri].downwash_m_s = downwash
+
+        let world_axis = world.bodies[bi].rot.mul_vec3(ab.rotors[ri].local_axis).normalize_or_zero()
+        let world_pos = world.bodies[bi].pos.add(world.bodies[bi].rot.mul_vec3(ab.rotors[ri].local_pos))
+        world.apply_force_at_point(bid, world_axis.scale(thrust), world_pos)
+        // Reaction yaw torque opposing rotor spin
+        let yaw_torque = world_axis.scale(-ab.rotors[ri].spin_dir * torque)
+        world.bodies[bi].torque = world.bodies[bi].torque.add(yaw_torque)
+    }
+
+    // 2. Bluff-body aerodynamic drag + global wind gusts on every dynamic rigid body
+    for i in 0..world.bodies.len() {
+        if !world.bodies[i].alive || world.bodies[i].is_static { continue }
+        let pos = world.bodies[i].pos
+        let wind_v = sample_wind(ab.wind, pos, t_now)
+        // Add induced downwash from any spinning rotors directly above this body
+        let dw_add = math.DVec3.ZERO
+        for ri in 0..ab.rotors.len() {
+            if ab.rotors[ri].downwash_m_s < 0.5 { continue }
+            let rbi = ab.rotors[ri].body_id.to_u64()
+            if rbi == i || rbi >= world.bodies.len() || !world.bodies[rbi].alive { continue }
+            let rpos = world.bodies[rbi].pos.add(world.bodies[rbi].rot.mul_vec3(ab.rotors[ri].local_pos))
+            let dy = rpos.y - pos.y
+            if dy > 0.05 && dy < 4.0 {
+                let dx = pos.x - rpos.x
+                let dz = pos.z - rpos.z
+                let rad2 = dx * dx + dz * dz
+                let cone_r = ab.rotors[ri].radius_m * (1.2 + dy * 0.35)
+                if rad2 < cone_r * cone_r {
+                    let atten = 1.0 / (1.0 + dy * 0.6)
+                    dw_add = dw_add.add(math.DVec3.new(0.0, -ab.rotors[ri].downwash_m_s * atten, 0.0))
+                }
+            }
+        }
+        let v_air = wind_v.add(dw_add)
+        let v_rel = world.bodies[i].vel.sub(v_air)
+        let speed = std.f64.sqrt(v_rel.dot(v_rel))
+        if speed > 1.0e-4 {
+            let rho = air_density_at(ab.wind, pos.y)
+            let he = crucible_physics.shape_half_extents(world.bodies[i].shape)
+            let cross_a = 4.0 * std.f64.max(he.x * he.y, std.f64.max(he.y * he.z, he.z * he.x))
+            let cd = 1.05
+            let drag_mag = 0.5 * rho * cd * cross_a * speed * speed
+            // Clamp extreme drag forces for numerical stability on tiny debris
+            let max_f = world.bodies[i].mass * 120.0
+            let f_clamped = std.f64.min(drag_mag, max_f)
+            let f_drag = v_rel.scale(-f_clamped / speed)
+            world.bodies[i].force = world.bodies[i].force.add(f_drag)
+        }
+    }
+
+    // 3. Energetic initiation & detonation checks (thermal auto-ignition, blasting cap, or shock impact)
+    let to_detonate: Vec<u32> = []
+    for i in 0..world.bodies.len() {
+        if !world.bodies[i].alive { continue }
+        let .Some(mat) = reg.get_props(world.bodies[i].material_id) else { continue }
+        if !crucible_materials.is_energetic(mat) { continue }
+        let triggered = false
+        if mat.ignition_temp_k > 0.0 && world.bodies[i].temp_k >= mat.ignition_temp_k {
+            triggered = true
+        }
+        if !triggered && mat.impact_sensitivity_j > 0.0 {
+            for ci in 0..world.contacts.len() {
+                let c = world.contacts[ci]
+                if (c.body_a == world.bodies[i].id || c.body_b == world.bodies[i].id) && c.impact_energy_j >= mat.impact_sensitivity_j {
+                    triggered = true
+                    break
+                }
+            }
+        }
+        if triggered {
+            to_detonate.push(world.bodies[i].id)
+        }
+    }
+
+    for di in 0..to_detonate.len() {
+        detonate_body(mut ab, mut world, mut thermo, to_detonate[di], reg)
+    }
+
+    // 4. Advance active Friedlander shockwaves
+    for wi in 0..ab.waves.len() {
+        if !ab.waves[wi].active { continue }
+        ab.waves[wi].age_s += dt
+        // Shockwave expands at ~450 m/s (supersonic near source, decaying to sonic 343 m/s)
+        ab.waves[wi].radius_m += 380.0 * dt
+        if ab.waves[wi].radius_m >= ab.waves[wi].max_radius_m {
+            ab.waves[wi].active = false
+        }
+    }
+
+    // 5. Advance atmospheric fire, smoke, spark, and shockwave particles
+    let kept: Vec<SimParticle> = Vec.with_capacity<SimParticle>(ab.particles.len())
+    for pi in 0..ab.particles.len() {
+        let p = ab.particles[pi]
+        p.age_s += dt.to_f32()
+        if p.age_s >= p.max_age_s { continue }
+        let wv = sample_wind(ab.wind, p.pos, t_now)
+        if p.kind == PARTICLE_SPARK {
+            p.vel = p.vel.add(world.config.gravity.scale(dt))
+            p.vel = p.vel.scale(std.f64.max(0.0, 1.0 - 1.2 * dt))
+        } else if p.kind == PARTICLE_FIREBALL || p.kind == PARTICLE_SMOKE {
+            // Buoyant rise + wind advection + expansion
+            let buoy = if p.kind == PARTICLE_FIREBALL { 6.5 } else { 2.2 }
+            p.vel = p.vel.add(math.DVec3.new(0.0, buoy * dt, 0.0))
+            p.vel = p.vel.add(wv.sub(p.vel).scale(std.f64.min(1.0, 1.8 * dt)))
+            p.size_m += (if p.kind == PARTICLE_FIREBALL { 2.4 } else { 1.4 }) * dt.to_f32()
+        } else if p.kind == PARTICLE_SHOCKWAVE {
+            p.size_m += 18.0 * dt.to_f32()
+        }
+        p.pos = p.pos.add(p.vel.scale(dt))
+        if p.pos.y < world.config.ground_y + 0.05 {
+            p.pos = math.DVec3.new(p.pos.x, world.config.ground_y + 0.05, p.pos.z)
+            if p.vel.y < 0.0 { p.vel = math.DVec3.new(p.vel.x * 0.5, -p.vel.y * 0.3, p.vel.z * 0.5) }
+        }
+        kept.push(p)
+    }
+    ab.particles = kept
+}
+
+/// Executes a physically scaled energetic detonation (C4, TNT, Black Powder, PETN, ANFO, Thermite):
+/// applies Friedlander overpressure impulse, fractures brittle masonry/concrete structures,
+/// injects thermal flash heat, and emits fireball/smoke/spark/shockwave particles.
+pub fn detonate_body(
+    mut ab: AeroBlastWorld,
+    mut world: crucible_physics.PhysicsWorld,
+    mut thermo: crucible_thermo.ThermoField,
+    body_id: u32,
+    reg: crucible_materials.MaterialRegistry
+) {
+    let idx = body_id.to_u64()
+    if idx >= world.bodies.len() || !world.bodies[idx].alive { return }
+    let .Some(mat) = reg.get_props(world.bodies[idx].material_id) else { return }
+
+    let origin = world.bodies[idx].pos
+    let mass_kg = std.f64.max(world.bodies[idx].mass, 0.05)
+
+    // Thermite is sustained extreme-heat melt-through rather than brisant high-explosive shock
+    if !mat.is_high_explosive && mat.detonation_velocity < 10.0 {
+        world.bodies[idx].temp_k = 2850.0
+        for i in 0..world.bodies.len() {
+            if i == idx || !world.bodies[i].alive { continue }
+            let dvec = world.bodies[i].pos.sub(origin)
+            let dist = std.f64.sqrt(dvec.dot(dvec))
+            if dist < 1.2 {
+                thermo.inject_heat(world.bodies[i].id, -1i32, 8.0e5 / std.f64.max(dist * dist, 0.08))
+            }
+        }
+        return
+    }
+
+    // Consume explosive charge
+    world.bodies[idx].alive = false
+    for ji in 0..world.joints.len() {
+        if world.joints[ji].body_a == body_id || world.joints[ji].body_b == body_id {
+            world.joints[ji].intact = false
+        }
+    }
+    ab.total_detonations += 1
+
+    // TNT-equivalent yield (1 kg TNT = 4.184 MJ)
+    let tnt_equiv = std.f64.max(mass_kg * (mat.detonation_energy / 4.184e6), 0.05)
+    let cube_w = std.f64.cbrt(tnt_equiv)
+    let blast_radius = std.f64.max(3.5, 9.5 * cube_w)
+
+    ab.waves.push(BlastWave {
+        origin
+        tnt_equiv_kg: tnt_equiv
+        radius_m: 0.25
+        max_radius_m: blast_radius
+        peak_overpressure_pa: 1.8e6 * cube_w
+        age_s: 0.0
+        active: true
+    })
+
+    // Apply Friedlander overpressure impulse & structural fracture to every body inside blast radius
+    let to_fracture: Vec<u32> = []
+    let frac_dirs: Vec<math.DVec3> = []
+    let frac_speeds: Vec<f64> = []
+
+    let n_bodies = world.bodies.len()
+    for i in 0..n_bodies {
+        if i == idx || !world.bodies[i].alive { continue }
+        let delta = world.bodies[i].pos.sub(origin)
+        let dist = std.f64.max(std.f64.sqrt(delta.dot(delta)), 0.20)
+        if dist > blast_radius { continue }
+        let dir = if delta.dot(delta) > 1.0e-8 { delta.normalize_or_zero() } else { math.DVec3.Y }
+
+        // Hopkinson-Cranz scaled distance Z = R / W^(1/3)
+        let z = dist / std.f64.max(cube_w, 0.15)
+        // Peak incident overpressure approximation (Pa)
+        let p_over = (8.0e5 / (z * z * z) + 2.2e5 / (z * z) + 6.5e4 / z) * (if mat.is_high_explosive { 1.0 } else { 0.35 })
+        // Positive-phase specific impulse (Pa * s)
+        let spec_imp = 260.0 * cube_w / std.f64.max(dist, 0.25)
+
+        let he = crucible_physics.shape_half_extents(world.bodies[i].shape)
+        let exposed_area = std.f64.max(4.0 * (he.x * he.y + he.y * he.z + he.z * he.x) * 0.35, 0.01)
+        let impulse_mag = spec_imp * exposed_area
+        let impulse_vec = dir.scale(impulse_mag).add(math.DVec3.new(0.0, impulse_mag * 0.18, 0.0))
+
+        // Thermal fireball flash heating
+        thermo.inject_heat(world.bodies[i].id, -1i32, 3.5e6 * tnt_equiv / (dist * dist))
+
+        // Check structural blast overpressure fracture (brittle masonry/concrete/glass shatter cleanly!)
+        let .Some(bmat) = reg.get_props(world.bodies[i].material_id) else { continue }
+        let is_brittle = bmat.failure_mode is crucible_materials.FailureMode.Brittle
+        let thresh = if is_brittle { bmat.ultimate_tensile * 0.45 } else { bmat.ultimate_tensile * 0.85 }
+        if !world.bodies[i].is_static && p_over > thresh && dist < blast_radius * 0.65 {
+            to_fracture.push(world.bodies[i].id)
+            frac_dirs.push(dir)
+            let eject = std.f64.min(35.0, impulse_mag / std.f64.max(world.bodies[i].mass, 0.1))
+            frac_speeds.push(eject)
+        } else {
+            world.apply_impulse_at_point(world.bodies[i].id, impulse_vec, world.bodies[i].pos)
+        }
+    }
+
+    // Break weakened mortar/weld joints near blast epicenter
+    for ji in 0..world.joints.len() {
+        if !world.joints[ji].intact { continue }
+        let ia = world.joints[ji].body_a.to_u64()
+        let ib = world.joints[ji].body_b.to_u64()
+        if ia >= world.bodies.len() || ib >= world.bodies.len() { continue }
+        let mid = world.bodies[ia].pos.add(world.bodies[ib].pos).scale(0.5)
+        let dvec = mid.sub(origin)
+        let dist = std.f64.max(std.f64.sqrt(dvec.dot(dvec)), 0.15)
+        if dist < blast_radius * 0.55 {
+            world.joints[ji].intact = false
+            world.total_fractures += 1
+        }
+    }
+
+    for fi in 0..to_fracture.len() {
+        let _ = world.fracture_body(to_fracture[fi], frac_dirs[fi], frac_speeds[fi], reg)
+    }
+
+    // Emit dramatic HDR fireball, shockwave shell, dark smoke plume, and bright sparks!
+    ab.emit_particle(SimParticle {
+        pos: origin, vel: math.DVec3.ZERO, size_m: 0.4, age_s: 0.0, max_age_s: 0.35, kind: PARTICLE_SHOCKWAVE, temp_k: 2200.0
+    })
+    for _ in 0..18u64 {
+        let rx = next_rand_signed(mut ab)
+        let ry = std.f64.abs(next_rand_signed(mut ab)) + 0.2
+        let rz = next_rand_signed(mut ab)
+        let dir = math.DVec3.new(rx, ry, rz).normalize_or_zero()
+        ab.emit_particle(SimParticle {
+            pos: origin.add(dir.scale(0.15))
+            vel: dir.scale(6.0 + 8.0 * std.f64.abs(next_rand_signed(mut ab)))
+            size_m: 0.45
+            age_s: 0.0
+            max_age_s: 0.85
+            kind: PARTICLE_FIREBALL
+            temp_k: 2800.0
+        })
+    }
+    for _ in 0..24u64 {
+        let rx = next_rand_signed(mut ab)
+        let ry = std.f64.abs(next_rand_signed(mut ab)) + 0.3
+        let rz = next_rand_signed(mut ab)
+        let dir = math.DVec3.new(rx, ry, rz).normalize_or_zero()
+        ab.emit_particle(SimParticle {
+            pos: origin.add(dir.scale(0.25))
+            vel: dir.scale(3.0 + 5.0 * std.f64.abs(next_rand_signed(mut ab)))
+            size_m: 0.55
+            age_s: 0.0
+            max_age_s: 3.2
+            kind: PARTICLE_SMOKE
+            temp_k: 520.0
+        })
+    }
+    for _ in 0..28u64 {
+        let rx = next_rand_signed(mut ab)
+        let ry = std.f64.abs(next_rand_signed(mut ab)) + 0.1
+        let rz = next_rand_signed(mut ab)
+        let dir = math.DVec3.new(rx, ry, rz).normalize_or_zero()
+        ab.emit_particle(SimParticle {
+            pos: origin
+            vel: dir.scale(14.0 + 22.0 * std.f64.abs(next_rand_signed(mut ab)))
+            size_m: 0.07
+            age_s: 0.0
+            max_age_s: 1.4
+            kind: PARTICLE_SPARK
+            temp_k: 2600.0
+        })
+    }
 }
