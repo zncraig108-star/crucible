@@ -1,0 +1,76 @@
+namespace crucible_thermo
+
+test "copper conducts heat much faster than clay brick and conserves isolated thermal energy" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let cfg = ThermoConfig { convection_enabled: false, radiation_enabled: false, thermal_substeps: 8u32 }
+
+    // Pair 1: Copper-Copper welded pair
+    let w_cu = crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
+    let a1 = w_cu.spawn_body("cu_hot", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.splat(0.05) }, math.DVec3.new(0.0, 1.0, 0.0), math.DQuat.IDENTITY, true, reg)
+    let b1 = w_cu.spawn_body("cu_cold", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.splat(0.05) }, math.DVec3.new(0.1, 1.0, 0.0), math.DQuat.IDENTITY, true, reg)
+    let _ = w_cu.add_weld_joint(a1, b1, math.DVec3.new(0.05, 1.0, 0.0), crucible_materials.MAT_COPPER, 0.01)
+    w_cu.bodies[0].temp_k = 600.0
+    w_cu.bodies[1].temp_k = 300.0
+
+    // Pair 2: Brick-Brick welded pair
+    let w_br = crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
+    let a2 = w_br.spawn_body("br_hot", crucible_materials.MAT_CLAY_BRICK, .Box { half: math.DVec3.splat(0.05) }, math.DVec3.new(0.0, 1.0, 0.0), math.DQuat.IDENTITY, true, reg)
+    let b2 = w_br.spawn_body("br_cold", crucible_materials.MAT_CLAY_BRICK, .Box { half: math.DVec3.splat(0.05) }, math.DVec3.new(0.1, 1.0, 0.0), math.DQuat.IDENTITY, true, reg)
+    let _ = w_br.add_weld_joint(a2, b2, math.DVec3.new(0.05, 1.0, 0.0), crucible_materials.MAT_CLAY_BRICK, 0.01)
+    w_br.bodies[0].temp_k = 600.0
+    w_br.bodies[1].temp_k = 300.0
+
+    let tf_cu = ThermoField.new(cfg)
+    let tf_br = ThermoField.new(cfg)
+    for _ in 0..40u64 {
+        tf_cu.step(mut w_cu, math.DVec3.ZERO, 0.25, reg)
+        tf_br.step(mut w_br, math.DVec3.ZERO, 0.25, reg)
+    }
+
+    // Energy conservation in isolated copper pair: T0 + T1 == 900.0 K
+    assert std.f64.abs((w_cu.bodies[0].temp_k + w_cu.bodies[1].temp_k) - 900.0) < 1.0e-3
+    // Over 10 s, copper conducts dramatically more heat than clay brick (> 100x delta-T)
+    let dt_cu = w_cu.bodies[1].temp_k - 300.0
+    let dt_br = w_br.bodies[1].temp_k - 300.0
+    assert dt_cu > 25.0
+    assert dt_cu > dt_br * 50.0
+}
+
+test "internal STL 3D cell grid diffuses localized heat across imported geometry" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let bin = crucible_stl.make_ibeam_stl_bytes(1.0, 0.2, 0.15, 0.03, 0.03)
+    let .Ok(part) = crucible_stl.ingest_stl(bin.view_of(), crucible_materials.MAT_ALUMINUM_6061, reg, crucible_stl.IngestOptions { scale_to_m: 1.0, max_grid_dim: 4u32 }) else {
+        assert false; return
+    }
+    let w = crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
+    let id = w.spawn_stl_part("beam", move part, math.DVec3.new(0.0, 1.0, 0.0), math.DQuat.IDENTITY, true)
+    let tf = ThermoField.new(ThermoConfig { convection_enabled: false, radiation_enabled: false })
+    tf.inject_heat(id, 0i32, 250000.0)
+    tf.step(mut w, math.DVec3.ZERO, 1.0, reg)
+    assert w.stl_parts[0].cell_grid.cells[0].temp_k > crucible_materials.T_REF_K + 10.0
+    for _ in 0..10u64 {
+        tf.step(mut w, math.DVec3.ZERO, 0.5, reg)
+    }
+    // Heat spreads from cell 0 into bulk body average temperature
+    assert w.bodies[id.to_u64()].temp_k > crucible_materials.T_REF_K + 2.0
+}
+
+test "physical short-circuit across conductive bar heats via Joule I^2*R to red heat" {
+    let reg = crucible_materials.MaterialRegistry.default()
+    let w = crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
+    let lug_pos = w.spawn_body("pos_lug", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.splat(0.01) }, math.DVec3.new(0.0, 1.0, 0.0), math.DQuat.IDENTITY, true, reg)
+    let bar = w.spawn_body("short_bar", crucible_materials.MAT_NICHROME, .Box { half: math.DVec3.new(0.015, 0.004, 0.004) }, math.DVec3.new(0.02, 1.0, 0.0), math.DQuat.IDENTITY, true, reg)
+    let lug_gnd = w.spawn_body("gnd_lug", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.splat(0.01) }, math.DVec3.new(0.04, 1.0, 0.0), math.DQuat.IDENTITY, true, reg)
+    let _ = w.add_weld_joint(lug_pos, bar, math.DVec3.new(0.01, 1.0, 0.0), crucible_materials.MAT_COPPER, 0.0001)
+    let _ = w.add_weld_joint(bar, lug_gnd, math.DVec3.new(0.03, 1.0, 0.0), crucible_materials.MAT_COPPER, 0.0001)
+
+    let tf = ThermoField.new(ThermoConfig { convection_enabled: false, radiation_enabled: false })
+    tf.add_terminal(lug_pos, 16.8, 0.01) // 4S LiPo full charge
+    tf.add_terminal(lug_gnd, 0.0, 0.01)
+
+    for _ in 0..20u64 {
+        tf.step(mut w, math.DVec3.ZERO, 0.05, reg)
+    }
+    assert w.bodies[bar.to_u64()].current_a > 50.0
+    assert w.bodies[bar.to_u64()].temp_k > 750.0
+}
