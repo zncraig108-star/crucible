@@ -1,0 +1,64 @@
+namespace crucible_modes
+
+test "all 7 branded modes build valid showcases and export portable JSON blueprints" {
+    let modes = all_modes()
+    for i in 0..7u64 {
+        let m = modes[i]
+        assert GameMode.from_slug(m.slug()) == .Some(m)
+        let s = build_mode_showcase(m)
+        assert s.physics.bodies.len() >= 4
+        s.step(0.016)
+        let bp = s.export_blueprint_json()
+        let dec = decode_blueprint_json(bp)
+        assert dec is .Ok(_)
+    }
+}
+
+test "CAPSTONE E2E: Blast Range quadcopter flies on PCB+LiPo+BEM rotors and electrically detonates C4 to breach bunker" {
+    let s = build_mode_showcase(.BlastRange)
+    assert s.drone_body_id >= 0i32
+    assert s.payload_body_id >= 0i32
+
+    // Phase 1: Armed takeoff & hover powered by real 4S LiPo -> PCB trace -> 4 ESCs -> 4 BEM propellers!
+    s.rc.armed = true
+    s.rc.detonate_trigger = false
+    s.rc.target_altitude_m = 1.6
+    for _ in 0..45u64 {
+        s.step(0.02)
+    }
+    let drone_y = s.physics.bodies[s.drone_body_id.to_u64()].pos.y
+    assert drone_y > 0.90
+    assert s.circuits.total_power_w > 20.0
+    assert s.aero.total_detonations == 0
+
+    // Phase 2: Trigger armed electric detonation -> MCU drives firing MOSFET gate to 5V ->
+    //          Nichrome blasting-cap heats via I^2*R -> fires C4 -> Friedlander shockwave breaches bunker!
+    s.rc.detonate_trigger = true
+    for _ in 0..25u64 {
+        s.step(0.02)
+    }
+    assert s.aero.total_detonations >= 1
+    assert s.physics.total_fractures >= 2
+    assert s.aero.particles.len() > 20
+    assert s.challenge.completed
+}
+
+test "Citadel & Siege trebuchet boulder fractures mortared medieval castle wall" {
+    let s = build_mode_showcase(.CitadelSiege)
+    for _ in 0..50u64 {
+        s.step(0.02)
+    }
+    assert s.physics.total_fractures >= 1
+}
+
+test "Span Works steel Warren truss bridge carries rolling load under crosswind" {
+    let s = build_mode_showcase(.SpanWorks)
+    for _ in 0..30u64 {
+        s.step(0.02)
+    }
+    let intact: u64 = 0
+    for j in 0..s.physics.joints.len() {
+        if s.physics.joints[j].intact { intact += 1 }
+    }
+    assert intact > 10
+}

@@ -1,9 +1,331 @@
+/// The 7 Branded Crucible Proving Ground Modes, Coupled Multi-Physics Session Orchestrator,
+/// Engineering Challenges/Contracts, and Portable JSON Blueprint Save/Load.
 namespace crucible_modes
 
-pub fn greet() -> str {
-    "hello from crucible_modes\n"
+/// The 7 cohesive branded Proving Ground modes of Crucible.
+@derive(Copy, Eq, Show)
+pub enum GameMode {
+    OpenCrucible
+    CircuitFoundry
+    SpanWorks
+    CitadelSiege
+    AeroLab
+    BlastRange
+    MaterialsBench
 }
 
-test "greets" {
-    assert greet() == "hello from crucible_modes\n"
+pub fn GameMode.slug(m: GameMode) -> str {
+    match m {
+        .OpenCrucible => "open_crucible"
+        .CircuitFoundry => "circuit_foundry"
+        .SpanWorks => "span_works"
+        .CitadelSiege => "citadel_siege"
+        .AeroLab => "aero_lab"
+        .BlastRange => "blast_range"
+        .MaterialsBench => "materials_bench"
+    }
+}
+
+pub fn GameMode.title(m: GameMode) -> str {
+    match m {
+        .OpenCrucible => "Open Crucible"
+        .CircuitFoundry => "Circuit Foundry"
+        .SpanWorks => "Span Works"
+        .CitadelSiege => "Citadel & Siege"
+        .AeroLab => "Aero Lab"
+        .BlastRange => "Blast Range"
+        .MaterialsBench => "Materials Bench"
+    }
+}
+
+pub fn GameMode.tagline(m: GameMode) -> str {
+    match m {
+        .OpenCrucible => "Unrestricted multi-physics sandbox: all 64+ materials, STL import, circuits, flight & energetics."
+        .CircuitFoundry => "Electrical engineering & multi-layer 2D/3D PCB lab with MNA solver, Joule heating & burnout."
+        .SpanWorks => "Bridge & civil structural proving ground with tension/compression stress & crosswind load tests."
+        .CitadelSiege => "Medieval masonry, mortared stone arches, counterweight trebuchets & black-powder siegecraft."
+        .AeroLab => "Drone airframes, brushless ESC/motor propulsion, BEM rotors, wind gusts & PID/Lua flight control."
+        .BlastRange => "Energetics & demolition range featuring wired electric blasting caps & armed quadcopter C4 strike."
+        .MaterialsBench => "Metallurgy, thermal conductivity, fracture toughness & custom STL material benchmarking rig."
+    }
+}
+
+pub fn GameMode.from_slug(s: str) -> Option<GameMode> {
+    if s == "open_crucible" || s == "crucible" || s == "sandbox" { .Some(.OpenCrucible) }
+    else if s == "circuit_foundry" || s == "pcb" || s == "ee" { .Some(.CircuitFoundry) }
+    else if s == "span_works" || s == "bridge" || s == "bridges" { .Some(.SpanWorks) }
+    else if s == "citadel_siege" || s == "medieval" || s == "castle" { .Some(.CitadelSiege) }
+    else if s == "aero_lab" || s == "drone" || s == "aero" { .Some(.AeroLab) }
+    else if s == "blast_range" || s == "blast" || s == "explosives" { .Some(.BlastRange) }
+    else if s == "materials_bench" || s == "materials" || s == "bench" { .Some(.MaterialsBench) }
+    else { .None }
+}
+
+pub fn all_modes() -> [GameMode; 7] {
+    [
+        .OpenCrucible,
+        .CircuitFoundry,
+        .SpanWorks,
+        .CitadelSiege,
+        .AeroLab,
+        .BlastRange,
+        .MaterialsBench,
+    ]
+}
+
+/// Gravity preset options for live zero-restart Physics Settings.
+@derive(Copy, Eq, Show)
+pub enum GravityPreset {
+    Earth
+    Moon
+    Mars
+    ZeroG
+}
+
+pub fn GravityPreset.vec(g: GravityPreset) -> math.DVec3 {
+    match g {
+        .Earth => math.DVec3.new(0.0, -9.80665, 0.0)
+        .Moon => math.DVec3.new(0.0, -1.62, 0.0)
+        .Mars => math.DVec3.new(0.0, -3.721, 0.0)
+        .ZeroG => math.DVec3.ZERO
+    }
+}
+
+pub fn GravityPreset.label(g: GravityPreset) -> str {
+    match g {
+        .Earth => "Earth (9.81 m/s^2)"
+        .Moon => "Moon (1.62 m/s^2)"
+        .Mars => "Mars (3.72 m/s^2)"
+        .ZeroG => "Zero-G (0.00 m/s^2)"
+    }
+}
+
+/// Live engineering challenge / contract status for the active mode.
+pub struct ChallengeState {
+    pub title: str
+    pub objective: str
+    pub completed: bool
+    pub progress_pct: f32
+    pub status_line: str
+}
+
+/// Portable JSON blueprint snapshot for saving/sharing Crucible assemblies.
+@derive(std.Json)
+pub struct BlueprintBody {
+    pub label: str
+    pub material_id: u32
+    pub px: f64, pub py: f64, pub pz: f64
+    pub hx: f64, pub hy: f64, pub hz: f64
+    pub is_static: bool
+    pub temp_k: f64
+}
+
+@derive(std.Json)
+pub struct BlueprintDoc {
+    pub version: u32 = 1u32
+    pub mode_slug: str
+    pub time_scale: f64
+    pub bodies: Vec<BlueprintBody>
+}
+
+/// Unified coupled multi-physics simulation session tying together all 6 simulation layers.
+pub struct CrucibleSession {
+    pub mode: GameMode
+    pub reg: crucible_materials.MaterialRegistry
+    pub physics: crucible_physics.PhysicsWorld
+    pub thermo: crucible_thermo.ThermoField
+    pub circuits: crucible_electronics.CircuitWorld
+    pub aero: crucible_aero_blast.AeroBlastWorld
+    pub has_fc: bool
+    pub fc: crucible_electronics.FlightController
+    pub rc: crucible_electronics.RcInput
+    pub challenge: ChallengeState
+    pub gravity_preset: GravityPreset
+    pub time_scale: f64
+    pub paused: bool
+    pub selected_body_id: i32
+    pub selected_material_id: u32
+    pub drone_body_id: i32
+    pub payload_body_id: i32
+    pub circuit_tick_substeps: u32
+    pub step_count: u64
+}
+
+/// Sets gravity preset live (zero-restart).
+pub fn CrucibleSession.set_gravity(mut s: CrucibleSession, g: GravityPreset) {
+    s.gravity_preset = g
+    s.physics.config.gravity = g.vec()
+}
+
+/// Imports binary or ASCII STL bytes live with chosen physical material, exact inertia,
+/// and internal 3D thermal/electrical/stress cell grid!
+pub fn CrucibleSession.import_stl_bytes(
+    mut s: CrucibleSession,
+    label: str,
+    bytes: [u8],
+    material_id: u32,
+    pos: math.DVec3,
+    scale_to_m: f64
+) -> Result<u32, str> {
+    let part = match crucible_stl.ingest_stl(
+        bytes,
+        material_id,
+        s.reg,
+        crucible_stl.IngestOptions { scale_to_m, max_grid_dim: 6u32 }
+    ) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let bid = s.physics.spawn_stl_part(label, move part, pos, math.DQuat.IDENTITY, false)
+    s.selected_body_id = bid.to_i32()
+    .Ok(bid)
+}
+
+/// Advances the full coupled multi-physics simulation by `real_dt` seconds (scaled by `time_scale`).
+pub fn CrucibleSession.step(mut s: CrucibleSession, real_dt: f64) {
+    if s.paused || !(real_dt > 0.0) { return }
+    let clamped_scale = if s.time_scale < 0.0001 { 0.0001 } else if s.time_scale > 2.0 { 2.0 } else { s.time_scale }
+    let dt = std.f64.min(real_dt * clamped_scale, 0.025)
+
+    // 1. Flight Controller (PID or sandboxed pkg/lua MCU firmware) -> ESC PWM & MOSFET firing gate
+    if s.has_fc {
+        let _ = s.fc.step(s.physics, mut s.circuits, s.rc, dt)
+    }
+
+    // 2. Modified Nodal Analysis (MNA) Circuit Solver (multiple sub-ticks for crisp transient fidelity)
+    let c_sub = if s.circuit_tick_substeps < 1u32 { 1u32 } else { s.circuit_tick_substeps }
+    let c_dt = dt / c_sub.to_f64()
+    for _ in 0..c_sub {
+        s.circuits.step(mut s.physics, mut s.thermo, c_dt, s.reg)
+    }
+
+    // 3. Couple MNA Brushless ESC motor RPMs directly into AeroBlast BEM rotors!
+    let rotor_cursor: u64 = 0
+    for ci in 0..s.circuits.components.len() {
+        if s.circuits.components[ci].kind is .EscMotor { rpm, .. } {
+            if rotor_cursor < s.aero.rotors.len() {
+                s.aero.rotors[rotor_cursor].rpm = rpm
+                rotor_cursor += 1
+            }
+        }
+    }
+
+    // 4. 3D Thermal & Bulk Electrical Conduction Field
+    let wind_ref = crucible_aero_blast.sample_wind(s.aero.wind, math.DVec3.new(0.0, 2.0, 0.0), s.physics.sim_time_s)
+    s.thermo.step(mut s.physics, wind_ref, dt, s.reg)
+
+    // 5. Aerodynamics, Wind Gusts, BEM Rotors, Energetic Detonation & Friedlander Blast Waves
+    s.aero.step(mut s.physics, mut s.thermo, dt, s.reg)
+
+    // 6. 6-DOF Rigid-Body, Contact, Structural Joint Stress & Fracture Solver
+    s.physics.step(dt, s.reg)
+
+    s.step_count += 1
+    evaluate_challenge(mut s)
+}
+
+/// Evaluates live mode-specific engineering challenge contracts.
+priv fn evaluate_challenge(mut s: CrucibleSession) {
+    match s.mode {
+        .OpenCrucible => {
+            let alive: u64 = 0
+            for i in 0..s.physics.bodies.len() { if s.physics.bodies[i].alive { alive += 1 } }
+            s.challenge.progress_pct = 100.0
+            s.challenge.status_line = "Active bodies: ${alive} | Joints: ${s.physics.joints.len()} | Power: ${s.circuits.total_power_w.to_i64()} W"
+        }
+        .CircuitFoundry => {
+            let max_t: f64 = 293.15
+            for i in 0..s.circuits.components.len() {
+                if s.circuits.components[i].temp_k > max_t { max_t = s.circuits.components[i].temp_k }
+            }
+            let pct = std.f64.min(100.0, ((max_t - 293.15) / 150.0) * 100.0)
+            s.challenge.progress_pct = pct.to_f32()
+            if s.circuits.blown_count > 0 {
+                s.challenge.completed = true
+                s.challenge.status_line = "Protection tripped! Blown elements: ${s.circuits.blown_count} | Peak T: ${max_t.to_i64()} K"
+            } else {
+                s.challenge.status_line = "Bus V: ${s.circuits.node_voltages[1].to_i64()} V | Power: ${s.circuits.total_power_w.to_i64()} W | Peak T: ${max_t.to_i64()} K"
+            }
+        }
+        .SpanWorks => {
+            let intact: u64 = 0
+            let max_sr: f64 = 0.0
+            for j in 0..s.physics.joints.len() {
+                if s.physics.joints[j].intact { intact += 1 }
+                if s.physics.joints[j].stress_ratio > max_sr { max_sr = s.physics.joints[j].stress_ratio }
+            }
+            let hold_ok = intact == s.physics.joints.len() && s.physics.sim_time_s >= 1.5
+            if hold_ok { s.challenge.completed = true }
+            s.challenge.progress_pct = std.f64.min(100.0, (s.physics.sim_time_s / 1.5) * 100.0).to_f32()
+            s.challenge.status_line = "Intact joints: ${intact}/${s.physics.joints.len()} | Peak stress: ${(max_sr * 100.0).to_i64()}%"
+        }
+        .CitadelSiege => {
+            let broken = s.physics.total_fractures
+            if broken >= 3 { s.challenge.completed = true }
+            s.challenge.progress_pct = std.f64.min(100.0, (broken.to_f64() / 3.0) * 100.0).to_f32()
+            s.challenge.status_line = "Wall fractures: ${broken} | Debris active: ${s.physics.active_debris_count}"
+        }
+        .AeroLab => {
+            let alt = if s.drone_body_id >= 0i32 && s.drone_body_id.to_u64() < s.physics.bodies.len() {
+                s.physics.bodies[s.drone_body_id.to_u64()].pos.y
+            } else { 0.0 }
+            if alt >= 2.0 { s.challenge.completed = true }
+            s.challenge.progress_pct = std.f64.min(100.0, (alt / 2.0) * 100.0).to_f32()
+            s.challenge.status_line = "Altitude: ${(alt * 100.0).to_i64()} cm | Armed: ${s.rc.armed} | Power: ${s.circuits.total_power_w.to_i64()} W"
+        }
+        .BlastRange => {
+            if s.aero.total_detonations > 0 && s.physics.total_fractures > 0 {
+                s.challenge.completed = true
+                s.challenge.progress_pct = 100.0
+                s.challenge.status_line = "Target breached! Detonations: ${s.aero.total_detonations} | Fractures: ${s.physics.total_fractures}"
+            } else {
+                let alt = if s.drone_body_id >= 0i32 && s.drone_body_id.to_u64() < s.physics.bodies.len() {
+                    s.physics.bodies[s.drone_body_id.to_u64()].pos.y
+                } else { 0.0 }
+                s.challenge.progress_pct = if s.rc.armed { 50.0 } else { 15.0 }
+                s.challenge.status_line = "Drone alt: ${(alt * 100.0).to_i64()} cm | Armed: ${s.rc.armed} | Detonations: ${s.aero.total_detonations}"
+            }
+        }
+        .MaterialsBench => {
+            let max_t: f64 = 293.15
+            for i in 0..s.physics.bodies.len() {
+                if s.physics.bodies[i].temp_k > max_t { max_t = s.physics.bodies[i].temp_k }
+            }
+            s.challenge.progress_pct = std.f64.min(100.0, ((max_t - 293.15) / 200.0) * 100.0).to_f32()
+            if max_t > 450.0 { s.challenge.completed = true }
+            s.challenge.status_line = "Specimens: ${s.physics.bodies.len()} | Peak specimen T: ${max_t.to_i64()} K"
+        }
+    }
+}
+
+/// Exports the active world bodies to a portable `.crucible.json` blueprint string.
+pub fn CrucibleSession.export_blueprint_json(s: CrucibleSession) -> str {
+    let list: Vec<BlueprintBody> = []
+    for i in 0..s.physics.bodies.len() {
+        let b = s.physics.bodies[i]
+        if !b.alive { continue }
+        let he = crucible_physics.shape_half_extents(b.shape)
+        list.push(BlueprintBody {
+            label: b.label.clone()
+            material_id: b.material_id
+            px: b.pos.x, py: b.pos.y, pz: b.pos.z
+            hx: he.x, hy: he.y, hz: he.z
+            is_static: b.is_static
+            temp_k: b.temp_k
+        })
+    }
+    std.json.encode<BlueprintDoc>(BlueprintDoc {
+        version: 1u32
+        mode_slug: s.mode.slug()
+        time_scale: s.time_scale
+        bodies: list
+    })
+}
+
+/// Parses a portable `.crucible.json` blueprint string.
+pub fn decode_blueprint_json(json_text: str) -> Result<BlueprintDoc, str> {
+    match (try std.json.decode<BlueprintDoc>(json_text)) {
+        .Ok(doc) => .Ok(doc)
+        .Err(_) => .Err("invalid crucible blueprint JSON")
+    }
 }

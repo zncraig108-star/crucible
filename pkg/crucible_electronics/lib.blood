@@ -307,11 +307,11 @@ pub fn CircuitWorld.step(
                 .EscMotor { kv_rpm_v, winding_r, pwm_duty, rpm, .. } => {
                     let d = if pwm_duty < 0.0 { 0.0 } else if pwm_duty > 1.0 { 1.0 } else { pwm_duty }
                     if d > 0.01 {
-                        // Effective DC-equivalent load on the DC bus: scales with PWM^2
-                        let g_eff = (d * d) / std.f64.max(winding_r, 0.02)
-                        let v_bemf = rpm / std.f64.max(kv_rpm_v, 10.0)
+                        // Realistic ESC-regulated DC bus draw (current-limited active PWM bridge)
+                        let v_bus = std.f64.max(cw.node_voltages[na.to_u64()] - cw.node_voltages[nb.to_u64()], 1.0)
+                        let i_est = std.f64.min(35.0, (v_bus * d) / std.f64.max(winding_r, 0.05))
+                        let g_eff = std.f64.min(2.5, (i_est * d) / v_bus)
                         stamp_conductance(mut g_mat, dim, na, nb, g_eff)
-                        stamp_current(mut i_rhs, na, nb, -g_eff * v_bemf / std.f64.max(d, 0.05))
                     } else {
                         stamp_conductance(mut g_mat, dim, na, nb, 1.0e-6)
                     }
@@ -466,8 +466,8 @@ pub fn CircuitWorld.step(
                         if target_body_id >= 0i32 {
                             let tid = target_body_id.to_u32()
                             cw.igniter_fired_bodies.push(tid)
-                            // Inject immediate detonation initiation pulse into attached explosive body
-                            thermo.inject_heat(tid, -1i32, 2.5e6)
+                            // Inject No. 8 blasting-cap booster initiation pulse into attached explosive body
+                            thermo.inject_heat(tid, -1i32, 1.2e7)
                         }
                     }
                 }
