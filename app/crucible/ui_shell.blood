@@ -71,10 +71,17 @@ pub enum Msg {
     RequestStlDiskLoad
     SpawnProceduralStl { kind: u8 }
     // Viewport pointer events
-    VpDown { btn: u8, clicks: u32, x_px: i32, y_px: i32, shift: bool }
+    VpDown { btn: u8, clicks: u32, x_px: i32, y_px: i32, shift: bool, ctrl: bool }
     VpMove { x_px: i32, y_px: i32 }
     VpUp { btn: u8 }
+    VpCancel
     VpWheel { dy_x10: i32 }
+    // Camera modes & Blender/FPS navigation
+    ToggleFirstPerson
+    CamMove { fwd: i8, right: i8, up: i8, sprint: bool }
+    QuickAddInFront
+    ResetCameraView
+    FocusSelected
     // Live Zero-Restart Graphics Settings
     SetRenderScale { pct: i32 }
     CycleProceduralDetail
@@ -436,8 +443,8 @@ pub fn on_msg(mut app: CrucibleApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> u
             }
         }
 
-        // --- 3D VIEWPORT POINTER CONTROLS ---
-        .VpDown { btn, clicks, x_px, y_px, shift } => {
+        // --- 3D VIEWPORT POINTER CONTROLS (Blender + FPS + Tools) ---
+        .VpDown { btn, clicks, x_px, y_px, shift, ctrl } => {
             let px = x_px.to_f32()
             let py = y_px.to_f32()
             app.cam_rig.last_px = px
@@ -445,10 +452,16 @@ pub fn on_msg(mut app: CrucibleApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> u
             let w_f = std.f32.max(app.vp_w.to_f32(), 1.0)
             let h_f = std.f32.max(app.vp_h.to_f32(), 1.0)
 
-            if btn == 1u8 {
-                app.cam_rig.drag_mode = if shift { 2u8 } else { 1u8 }
-            } else if btn == 2u8 {
-                app.cam_rig.drag_mode = 2u8
+            if btn == 2u8 {
+                // Blender Middle Mouse: MMB orbit, Shift+MMB pan, Ctrl+MMB dolly zoom
+                if shift { app.cam_rig.drag_mode = 2u8 }
+                else if ctrl { app.cam_rig.drag_mode = 4u8 }
+                else { app.cam_rig.drag_mode = 1u8 }
+            } else if btn == 1u8 {
+                // Right Mouse: Orbit / FPS Look (Shift+RMB pans)
+                if shift { app.cam_rig.drag_mode = 2u8 }
+                else if ctrl { app.cam_rig.drag_mode = 4u8 }
+                else { app.cam_rig.drag_mode = 1u8 }
             } else if btn == 0u8 {
                 let (orig, dir) = app.cam_rig.current.screen_ray(px, py, w_f, h_f)
                 let hit_opt = app.session.physics.raycast(orig, dir, 120.0)
@@ -578,6 +591,9 @@ pub fn on_msg(mut app: CrucibleApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> u
             } else if app.cam_rig.drag_mode == 2u8 {
                 app.cam_rig.pan(dx, dy)
                 app.dirty_render = true
+            } else if app.cam_rig.drag_mode == 4u8 {
+                app.cam_rig.dolly_drag(dy)
+                app.dirty_render = true
             } else if app.cam_rig.drag_mode == 3u8 && app.grab_body_id >= 0i32 {
                 let (orig, dir) = app.cam_rig.current.screen_ray(px, py, w_f, h_f)
                 let tgt = orig.add(dir.scale(app.grab_depth_m))
@@ -602,17 +618,56 @@ pub fn on_msg(mut app: CrucibleApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> u
                 if app.cam_rig.drag_mode == 3u8 || app.cam_rig.drag_mode == 1u8 {
                     app.cam_rig.drag_mode = 0u8
                 }
-            } else if btn == 1u8 && app.cam_rig.drag_mode == 1u8 {
-                app.cam_rig.drag_mode = 0u8
-            } else if btn == 2u8 && app.cam_rig.drag_mode == 2u8 {
-                app.cam_rig.drag_mode = 0u8
-            } else if btn == 1u8 && app.cam_rig.drag_mode == 2u8 {
+            } else {
                 app.cam_rig.drag_mode = 0u8
             }
+        }
+        .VpCancel => {
+            app.grab_body_id = -1i32
+            app.torch_active = false
+            app.cam_rig.drag_mode = 0u8
         }
         .VpWheel { dy_x10 } => {
             app.cam_rig.zoom_wheel(dy_x10.to_f32() * 0.1)
             app.dirty_render = true
+        }
+        .ToggleFirstPerson => {
+            app.cam_rig.toggle_first_person()
+            app.last_status_toast = if app.cam_rig.first_person { "First-Person (FPS) View · V for Orbit" } else { "Blender Orbit View · V for FPS" }
+            app.dirty_render = true
+        }
+        .CamMove { fwd, right, up, sprint } => {
+            app.cam_rig.move_key(fwd.to_f32(), right.to_f32(), up.to_f32(), sprint)
+            app.dirty_render = true
+        }
+        .QuickAddInFront => {
+            let eye = app.cam_rig.current.eye()
+            let fwd = app.cam_rig.current.target.sub(eye).normalize_or_zero()
+            let dist = if app.cam_rig.first_person { 3.0 } else { std.f32.min(app.cam_rig.current.distance, 4.0) }
+            let sp = eye.add(fwd.scale(dist))
+            let pos = math.DVec3.new(sp.x.to_f64(), std.f64.max(0.35, sp.y.to_f64()), sp.z.to_f64())
+            let bid = app.session.physics.spawn_body("user_block", app.session.selected_material_id, .Box { half: math.DVec3.new(0.28, 0.18, 0.22) }, pos, math.DQuat.IDENTITY, false, app.session.reg)
+            app.session.selected_body_id = bid.to_i32()
+            app.last_status_toast = "Added block #${bid} in front of camera"
+            app.dirty_render = true
+        }
+        .ResetCameraView => {
+            app.cam_rig.snap_to(default_camera_for_mode(app.session.mode))
+            app.last_status_toast = "Camera reset to hero view"
+            app.dirty_render = true
+        }
+        .FocusSelected => {
+            if app.session.selected_body_id >= 0i32 && app.session.selected_body_id.to_u64() < app.session.physics.bodies.len() {
+                let b = app.session.physics.bodies[app.session.selected_body_id.to_u64()]
+                if b.alive {
+                    app.cam_rig.focus_point(b.pos, 3.2)
+                    app.last_status_toast = "Focused ${b.label}"
+                    app.dirty_render = true
+                }
+            } else {
+                app.cam_rig.set_target(default_camera_for_mode(app.session.mode))
+                app.dirty_render = true
+            }
         }
 
         // --- LIVE ZERO-RESTART GRAPHICS SETTINGS ---
@@ -1390,6 +1445,7 @@ pub fn draw_app(app: CrucibleApp, mut v: ui.View<Msg>) {
 
     // Global window keyboard shortcuts (suppressed while STL modal is open, except Escape)
     let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
     v.key(.Escape, no_mods, Msg.EscapeAction)
     if !app.show_stl_dialog {
         v.key(.Space, no_mods, Msg.TogglePlay)
@@ -1403,6 +1459,23 @@ pub fn draw_app(app: CrucibleApp, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 112u32 }, no_mods, Msg.TogglePcbEditor) // p
         v.key(.Char { ch: 103u32 }, no_mods, Msg.ToggleSettingsShortcut) // g
         v.key(.Char { ch: 102u32 }, no_mods, Msg.HeroActionKey) // f (scoped to CitadelSiege / BlastRange)
+        v.key(.Char { ch: 118u32 }, no_mods, Msg.ToggleFirstPerson) // v (Orbit <-> FPS)
+        v.key(.Char { ch: 122u32 }, no_mods, Msg.FocusSelected) // z (Focus selected)
+        v.key(.Char { ch: 65u32 }, shift_mods, Msg.QuickAddInFront) // Shift+A (Blender Add)
+        v.key(.Char { ch: 97u32 }, shift_mods, Msg.QuickAddInFront) // Shift+a fallback
+        v.key(.Home, no_mods, Msg.ResetCameraView)
+        // WASD + Q/E camera navigation (normal + Shift sprint)
+        v.key(.Char { ch: 119u32 }, no_mods, Msg.CamMove { fwd: 1i8, right: 0i8, up: 0i8, sprint: false }) // w
+        v.key(.Char { ch: 115u32 }, no_mods, Msg.CamMove { fwd: -1i8, right: 0i8, up: 0i8, sprint: false }) // s
+        v.key(.Char { ch: 97u32 }, no_mods, Msg.CamMove { fwd: 0i8, right: -1i8, up: 0i8, sprint: false }) // a
+        v.key(.Char { ch: 100u32 }, no_mods, Msg.CamMove { fwd: 0i8, right: 1i8, up: 0i8, sprint: false }) // d
+        v.key(.Char { ch: 101u32 }, no_mods, Msg.CamMove { fwd: 0i8, right: 0i8, up: 1i8, sprint: false }) // e
+        v.key(.Char { ch: 113u32 }, no_mods, Msg.CamMove { fwd: 0i8, right: 0i8, up: -1i8, sprint: false }) // q
+        v.key(.Char { ch: 87u32 }, shift_mods, Msg.CamMove { fwd: 1i8, right: 0i8, up: 0i8, sprint: true }) // W
+        v.key(.Char { ch: 83u32 }, shift_mods, Msg.CamMove { fwd: -1i8, right: 0i8, up: 0i8, sprint: true }) // S
+        v.key(.Char { ch: 68u32 }, shift_mods, Msg.CamMove { fwd: 0i8, right: 1i8, up: 0i8, sprint: true }) // D
+        v.key(.Char { ch: 69u32 }, shift_mods, Msg.CamMove { fwd: 0i8, right: 0i8, up: 1i8, sprint: true }) // E
+        v.key(.Char { ch: 81u32 }, shift_mods, Msg.CamMove { fwd: 0i8, right: 0i8, up: -1i8, sprint: true }) // Q
         v.key(.Delete, no_mods, Msg.DeleteOrCancel)
         v.key(.Left, no_mods, Msg.RcSteer { roll: -1i8, pitch: 0i8 })
         v.key(.Right, no_mods, Msg.RcSteer { roll: 1i8, pitch: 0i8 })
@@ -1452,6 +1525,8 @@ pub fn draw_app(app: CrucibleApp, mut v: ui.View<Msg>) {
                     }
                 }
                 v.spacer("top_sp", .Fixed { pt: 0.0 }, .Fill)
+                let cam_lbl = if app.cam_rig.first_person { "FPS View" } else { "Orbit" }
+                chip_btn(mut v, "btn_cam_mode", cam_lbl, app.cam_rig.first_person, false, Msg.ToggleFirstPerson)
                 chip_btn(mut v, "btn_stl_hdr", "Import STL", app.show_stl_dialog, false, Msg.OpenStlDialog)
                 chip_btn(mut v, "btn_pcb_hdr", "2D PCB", app.show_pcb_editor, false, Msg.TogglePcbEditor)
             }
@@ -1495,23 +1570,42 @@ pub fn draw_app(app: CrucibleApp, mut v: ui.View<Msg>) {
                 v.col("left_col", ui.Box { w: .Fixed { pt: main_w }, h: .Fill, gap: 0.0 }) { mut v =>
                     // 3D Viewport with HUD Overlays & Interactive Pointer Input
                     v.stack("vp_stack", ui.Box { w: .Fill, h: .Fixed { pt: vp_h } }) { mut v =>
+                        v.image("viewport3d", ui.Size { w: main_w, h: vp_h }, app.viewport_img)
+                        // CRITICAL: `on_input_masked` attaches to the LAST emitted child (`viewport3d`)!
                         v.on_input_masked(ui.InputMask.pointer().with(.Wheel), |move e| match e.kind {
                             .Down { button, clicks } => {
                                 let b: u8 = match button { .Left => 0u8, .Right => 1u8, .Middle => 2u8 }
-                                .Send(Msg.VpDown { btn: b, clicks, x_px: e.x.to_i32(), y_px: e.y.to_i32(), shift: e.mods.shift })
+                                .Send(Msg.VpDown { btn: b, clicks, x_px: e.x.to_i32(), y_px: e.y.to_i32(), shift: e.mods.shift, ctrl: e.mods.ctrl })
                             }
                             .Move => .Send(Msg.VpMove { x_px: e.x.to_i32(), y_px: e.y.to_i32() })
                             .Up { button } => {
                                 let b: u8 = match button { .Left => 0u8, .Right => 1u8, .Middle => 2u8 }
                                 .Send(Msg.VpUp { btn: b })
                             }
+                            .Cancel => .Send(Msg.VpCancel)
                             .Wheel { dy, .. } => .Send(Msg.VpWheel { dy_x10: (dy * 10.0).to_i32() })
                             _ => .Pass
                         })
-                        v.image("viewport3d", ui.Size { w: main_w, h: vp_h }, app.viewport_img)
 
-                        // Floating HUD Overlay (Top-Left Telemetry + Bottom-Left Color Legend)
+                        // First-Person center crosshair overlay
+                        if app.cam_rig.first_person {
+                            let xh_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(56u8, 224u8, 255u8, 0.9)).with_radius(1.0))
+                            v.col("fps_xh_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.decorative()
+                                v.stack("fps_xh", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } }) { mut v =>
+                                    v.col("xh_h_w", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                                        v.row("xh_h", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: xh_st }) { mut _ => }
+                                    }
+                                    v.row("xh_v_w", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                                        v.col("xh_v", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: xh_st }) { mut _ => }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Floating HUD Overlay (decorative so mouse drags always hit viewport3d)
                         v.col("hud_overlay", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0) }) { mut v =>
+                            v.decorative()
                             let hud_bg = v.style(ui.Style {
                                 bg: .Some(ui.Color.srgb(11u8, 16u8, 26u8, 0.82))
                                 border_w: 1.0
@@ -1652,7 +1746,12 @@ pub fn draw_app(app: CrucibleApp, mut v: ui.View<Msg>) {
             v.row("hint_bar", ui.Box { w: .Fill, h: .Fixed { pt: HINT_BAR_H_PT }, align: .Center, justify: .SpaceBetween, style: hint_st }) { mut v =>
                 let h_st = v.style(ui.Style.plain().with_font(ui.Font.sized(10.0, ui.FACE_REGULAR)).with_color(ui.Color.srgb(140u8, 158u8, 182u8, 1.0)))
                 let t_st = v.style(ui.Style.plain().with_font(ui.Font.sized(10.0, ui.FACE_MEDIUM)).with_color(ui.Color.srgb(125u8, 211u8, 252u8, 1.0)))
-                v.text("hints", "RMB Orbit · MMB Pan · Wheel Zoom · Dbl-Click Focus · LMB Tool · Space Play · R Reset · 1-6 Tools · Esc Cancel", h_st)
+                let hint_txt = if app.cam_rig.first_person {
+                    "FPS View · WASD+QE Move (Shift Sprint) · RMB/MMB Look · LMB Tool/Place · Shift+A Add · V Orbit · Home Reset"
+                } else {
+                    "MMB/RMB Orbit · Shift+MMB Pan · Ctrl+MMB/Wheel Zoom · WASD+QE Move · V FPS · Shift+A Add · 1-6 Tools · Home Reset"
+                }
+                v.text("hints", hint_txt, h_st)
                 v.text("toast", app.last_status_toast, t_st)
             }
         }

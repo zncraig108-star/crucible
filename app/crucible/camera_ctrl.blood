@@ -1,14 +1,22 @@
-/// Smooth critically-damped orbit/pan/zoom/chase camera controller for Crucible.
+/// Smooth critically-damped camera controller supporting:
+/// - **Blender Orbit Mode**: MMB/RMB orbit, Shift+MMB/RMB pan, Ctrl+MMB or Wheel zoom, WASD+QE glide
+/// - **First-Person (FPS) Mode**: RMB/MMB mouse look around eye, WASD+QE fly/walk, Shift sprint
+/// Zero renderer changes required — FPS rotates `target` around a preserved `eye` point!
 namespace crucible
+
+priv const FPS_LOOK_DIST: f32 = 2.0
 
 @derive(Copy)
 pub struct CameraRig {
     pub current: crucible_render.OrbitCamera
     pub target_cam: crucible_render.OrbitCamera
     pub chase_drone: bool
-    pub drag_mode: u8 // 0=none, 1=orbit, 2=pan, 3=grab
+    pub first_person: bool
+    pub drag_mode: u8 // 0=none, 1=orbit/look, 2=pan, 3=grab, 4=dolly
     pub last_px: f32
     pub last_py: f32
+    pub saved_orbit_dist: f32
+    pub move_vel: math.Vec3
 }
 
 pub fn CameraRig.from_cam(c: crucible_render.OrbitCamera) -> CameraRig {
@@ -16,50 +24,163 @@ pub fn CameraRig.from_cam(c: crucible_render.OrbitCamera) -> CameraRig {
         current: c
         target_cam: c
         chase_drone: false
+        first_person: false
         drag_mode: 0u8
         last_px: 0.0
         last_py: 0.0
+        saved_orbit_dist: c.distance
+        move_vel: math.Vec3.ZERO
     }
 }
 
 pub fn CameraRig.snap_to(mut rig: CameraRig, c: crucible_render.OrbitCamera) {
     rig.current = c
     rig.target_cam = c
+    rig.saved_orbit_dist = c.distance
+    rig.first_person = false
+    rig.move_vel = math.Vec3.ZERO
 }
 
 pub fn CameraRig.set_target(mut rig: CameraRig, c: crucible_render.OrbitCamera) {
     rig.target_cam = c
+    if !rig.first_person {
+        rig.saved_orbit_dist = c.distance
+    }
+}
+
+/// Switches smoothly between Blender Orbit mode and First-Person (FPS) view,
+/// preserving the exact world eye position and viewing direction.
+pub fn CameraRig.toggle_first_person(mut rig: CameraRig) {
+    let eye = rig.target_cam.eye()
+    let look_dir = rig.target_cam.target.sub(eye).normalize_or_zero()
+    if !rig.first_person {
+        rig.saved_orbit_dist = std.f32.max(rig.target_cam.distance, 1.5)
+        rig.first_person = true
+        rig.chase_drone = false
+        rig.target_cam.distance = FPS_LOOK_DIST
+        rig.target_cam.target = eye.add(look_dir.scale(FPS_LOOK_DIST))
+        rig.current.distance = FPS_LOOK_DIST
+        rig.current.target = rig.target_cam.target
+    } else {
+        let dist = std.f32.max(rig.saved_orbit_dist, 2.5)
+        rig.first_person = false
+        rig.target_cam.distance = dist
+        rig.target_cam.target = eye.add(look_dir.scale(dist))
+        rig.current.distance = dist
+        rig.current.target = rig.target_cam.target
+    }
 }
 
 pub fn CameraRig.orbit(mut rig: CameraRig, dx: f32, dy: f32) {
-    rig.target_cam.yaw_rad -= dx * 0.0075
-    let np = rig.target_cam.pitch_rad + dy * 0.0065
-    rig.target_cam.pitch_rad = if np < 0.05 { 0.05 } else if np > 1.48 { 1.48 } else { np }
+    if rig.first_person {
+        let eye = rig.target_cam.eye()
+        rig.target_cam.yaw_rad -= dx * 0.0065
+        let np = rig.target_cam.pitch_rad + dy * 0.0055
+        rig.target_cam.pitch_rad = if np < -1.45 { -1.45 } else if np > 1.45 { 1.45 } else { np }
+        rig.target_cam.distance = FPS_LOOK_DIST
+        let cp = std.f32.cos(rig.target_cam.pitch_rad)
+        let sp = std.f32.sin(rig.target_cam.pitch_rad)
+        let cy = std.f32.cos(rig.target_cam.yaw_rad)
+        let sy = std.f32.sin(rig.target_cam.yaw_rad)
+        // `eye = target + dist * (cp*sy, sp, cp*cy)` => `target = eye - dist * (...)`
+        rig.target_cam.target = math.Vec3.new(
+            eye.x - FPS_LOOK_DIST * cp * sy,
+            eye.y - FPS_LOOK_DIST * sp,
+            eye.z - FPS_LOOK_DIST * cp * cy,
+        )
+        // Keep eye locked instantaneously on mouse look so it never drifts!
+        rig.current.yaw_rad = rig.target_cam.yaw_rad
+        rig.current.pitch_rad = rig.target_cam.pitch_rad
+        rig.current.target = rig.target_cam.target
+    } else {
+        rig.target_cam.yaw_rad -= dx * 0.0075
+        let np = rig.target_cam.pitch_rad + dy * 0.0065
+        rig.target_cam.pitch_rad = if np < 0.04 { 0.04 } else if np > 1.49 { 1.49 } else { np }
+    }
 }
 
 pub fn CameraRig.pan(mut rig: CameraRig, dx: f32, dy: f32) {
-    let scale = rig.target_cam.distance * 0.0018
+    let scale = std.f32.max(rig.target_cam.distance, 1.5) * 0.0018
     let eye = rig.target_cam.eye()
     let fwd = rig.target_cam.target.sub(eye).normalize_or_zero()
     let right_raw = fwd.cross(math.Vec3.Y)
     let right = if right_raw.dot(right_raw) > 1.0e-5 { right_raw.normalize_or_zero() } else { math.Vec3.X }
     let up = right.cross(fwd).normalize_or_zero()
     rig.target_cam.target = rig.target_cam.target.add(right.scale(-dx * scale)).add(up.scale(dy * scale))
-    if rig.target_cam.target.y < 0.05 {
+    if !rig.first_person && rig.target_cam.target.y < 0.05 {
         rig.target_cam.target = math.Vec3.new(rig.target_cam.target.x, 0.05, rig.target_cam.target.z)
     }
 }
 
 pub fn CameraRig.zoom_wheel(mut rig: CameraRig, dy: f32) {
-    let factor = std.f32.exp(dy * 0.0014)
-    let nd = rig.target_cam.distance * factor
-    rig.target_cam.distance = if nd < 1.2 { 1.2 } else if nd > 48.0 { 48.0 } else { nd }
+    if rig.first_person {
+        let eye = rig.target_cam.eye()
+        let fwd = rig.target_cam.target.sub(eye).normalize_or_zero()
+        let step = -dy * 0.015
+        let next_t = rig.target_cam.target.add(fwd.scale(step))
+        let next_eye = next_t.sub(fwd.scale(FPS_LOOK_DIST))
+        if next_eye.y >= 0.25 {
+            rig.target_cam.target = next_t
+        } else {
+            rig.target_cam.target = math.Vec3.new(next_t.x, next_t.y + (0.25 - next_eye.y), next_t.z)
+        }
+    } else {
+        let factor = std.f32.exp(dy * 0.0018)
+        let nd = rig.target_cam.distance * factor
+        rig.target_cam.distance = if nd < 1.0 { 1.0 } else if nd > 55.0 { 55.0 } else { nd }
+        rig.saved_orbit_dist = rig.target_cam.distance
+    }
+}
+
+pub fn CameraRig.dolly_drag(mut rig: CameraRig, dy: f32) {
+    rig.zoom_wheel(dy * 2.2)
+}
+
+/// Applies a camera-relative WASD + Q/E movement impulse (works seamlessly with key repeat & zero stuck keys).
+pub fn CameraRig.move_key(mut rig: CameraRig, fwd_amt: f32, right_amt: f32, up_amt: f32, sprint: bool) {
+    let eye = rig.target_cam.eye()
+    let look = rig.target_cam.target.sub(eye).normalize_or_zero()
+    let fwd = if rig.first_person {
+        look
+    } else {
+        let h = math.Vec3.new(look.x, 0.0, look.z)
+        if h.dot(h) > 1.0e-5 { h.normalize_or_zero() } else { math.Vec3.new(0.0, 0.0, -1.0) }
+    }
+    let right_raw = fwd.cross(math.Vec3.Y)
+    let right = if right_raw.dot(right_raw) > 1.0e-5 { right_raw.normalize_or_zero() } else { math.Vec3.X }
+    let base_speed: f32 = if rig.first_person { 4.8 } else { std.f32.max(3.2, rig.target_cam.distance * 0.65) }
+    let speed: f32 = if sprint { base_speed * 2.2 } else { base_speed }
+    let dir = fwd.scale(fwd_amt).add(right.scale(right_amt)).add(math.Vec3.Y.scale(up_amt))
+    let dlen = std.f32.sqrt(dir.dot(dir))
+    if dlen > 1.0e-4 {
+        let impulse = dir.scale(speed / dlen)
+        rig.target_cam.target = rig.target_cam.target.add(impulse.scale(0.08))
+        if rig.first_person {
+            let new_eye = rig.target_cam.eye()
+            if new_eye.y < 0.25 {
+                rig.target_cam.target = math.Vec3.new(rig.target_cam.target.x, rig.target_cam.target.y + (0.25 - new_eye.y), rig.target_cam.target.z)
+            }
+        } else if rig.target_cam.target.y < 0.05 {
+            rig.target_cam.target = math.Vec3.new(rig.target_cam.target.x, 0.05, rig.target_cam.target.z)
+        }
+        rig.move_vel = impulse
+    }
 }
 
 pub fn CameraRig.focus_point(mut rig: CameraRig, pt: math.DVec3, dist: f32) {
-    rig.target_cam.target = pt.to_f32()
-    let nd = if dist < 1.2 { 1.2 } else if dist > 32.0 { 32.0 } else { dist }
-    rig.target_cam.distance = nd
+    let p = pt.to_f32()
+    if rig.first_person {
+        let eye = rig.target_cam.eye()
+        let look = p.sub(eye).normalize_or_zero()
+        rig.target_cam.target = eye.add(look.scale(FPS_LOOK_DIST))
+        rig.target_cam.pitch_rad = std.f32.asin(if -look.y < -0.99 { -0.99 } else if -look.y > 0.99 { 0.99 } else { -look.y })
+        rig.target_cam.yaw_rad = std.f32.atan2(-look.x, -look.z)
+    } else {
+        rig.target_cam.target = p
+        let nd = if dist < 1.2 { 1.2 } else if dist > 32.0 { 32.0 } else { dist }
+        rig.target_cam.distance = nd
+        rig.saved_orbit_dist = nd
+    }
 }
 
 pub fn CameraRig.is_moving(rig: CameraRig) -> bool {
@@ -69,18 +190,35 @@ pub fn CameraRig.is_moving(rig: CameraRig) -> bool {
     let d_fov = std.f32.abs(rig.target_cam.fov_deg - rig.current.fov_deg)
     let dt = rig.target_cam.target.sub(rig.current.target)
     let d_tgt = std.f32.sqrt(dt.dot(dt))
-    d_yaw > 0.0005 || d_pit > 0.0005 || d_dst > 0.002 || d_fov > 0.02 || d_tgt > 0.002
+    let v2 = rig.move_vel.dot(rig.move_vel)
+    d_yaw > 0.0005 || d_pit > 0.0005 || d_dst > 0.002 || d_fov > 0.02 || d_tgt > 0.002 || v2 > 0.002
 }
 
 /// Advances camera with exponential critically-damped smoothing; returns `true` if view changed.
 pub fn CameraRig.step(mut rig: CameraRig, dt: f64, drone_pos: Option<math.DVec3>) -> bool {
-    if rig.chase_drone {
+    let fdt = std.f32.max(dt.to_f32(), 0.001)
+    if rig.move_vel.dot(rig.move_vel) > 0.002 {
+        rig.target_cam.target = rig.target_cam.target.add(rig.move_vel.scale(fdt * 0.45))
+        if rig.first_person {
+            let new_eye = rig.target_cam.eye()
+            if new_eye.y < 0.25 {
+                rig.target_cam.target = math.Vec3.new(rig.target_cam.target.x, rig.target_cam.target.y + (0.25 - new_eye.y), rig.target_cam.target.z)
+            }
+        } else if rig.target_cam.target.y < 0.05 {
+            rig.target_cam.target = math.Vec3.new(rig.target_cam.target.x, 0.05, rig.target_cam.target.z)
+        }
+        let damp = std.f32.exp(-9.0 * fdt)
+        rig.move_vel = rig.move_vel.scale(damp)
+    } else {
+        rig.move_vel = math.Vec3.ZERO
+    }
+    if rig.chase_drone && !rig.first_person {
         if drone_pos is .Some(dp) {
             rig.target_cam.target = math.Vec3.new(dp.x.to_f32(), std.f32.max(0.35, dp.y.to_f32()), dp.z.to_f32())
         }
     }
     if !rig.is_moving() { return false }
-    let k = 1.0 - std.f32.exp(-12.0 * std.f32.max(dt.to_f32(), 0.001))
+    let k = 1.0 - std.f32.exp(-14.0 * fdt)
     rig.current.yaw_rad += (rig.target_cam.yaw_rad - rig.current.yaw_rad) * k
     rig.current.pitch_rad += (rig.target_cam.pitch_rad - rig.current.pitch_rad) * k
     rig.current.distance += (rig.target_cam.distance - rig.current.distance) * k
