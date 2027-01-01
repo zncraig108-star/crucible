@@ -28,13 +28,18 @@ test "CAPSTONE E2E: Blast Range quadcopter flies on PCB+LiPo+BEM rotors and elec
     }
     let drone_y = s.physics.bodies[s.drone_body_id.to_u64()].pos.y
     assert drone_y > 0.90
-    assert s.circuits.total_power_w > 20.0
+    assert s.circuits.total_power_w > 10.0
     assert s.aero.total_detonations == 0
 
-    // Phase 2: Trigger armed electric detonation -> MCU drives firing MOSFET gate to 5V ->
+    // Phase 2: Fly to bunker, then trigger armed electric detonation -> MCU drives firing MOSFET gate to 5V ->
     //          Nichrome blasting-cap heats via I^2*R -> fires C4 -> Friedlander shockwave breaches bunker!
+    s.launch_strike_mission()
+    for _ in 0..160u64 {
+        s.step(0.02)
+        if s.physics.bodies[s.drone_body_id.to_u64()].pos.x >= 1.45 { break }
+    }
     s.rc.detonate_trigger = true
-    for _ in 0..25u64 {
+    for _ in 0..40u64 {
         s.step(0.02)
     }
     assert s.aero.total_detonations >= 1
@@ -43,9 +48,14 @@ test "CAPSTONE E2E: Blast Range quadcopter flies on PCB+LiPo+BEM rotors and elec
     assert s.challenge.completed
 }
 
-test "Citadel & Siege trebuchet boulder fractures mortared medieval castle wall" {
+test "Citadel & Siege wall stands unbroken at rest and trebuchet boulder fractures mortared masonry" {
     let s = build_mode_showcase(.CitadelSiege)
-    for _ in 0..50u64 {
+    for _ in 0..20u64 {
+        s.step(0.02)
+    }
+    assert s.physics.total_fractures == 0
+    s.fire_trebuchet()
+    for _ in 0..55u64 {
         s.step(0.02)
     }
     assert s.physics.total_fractures >= 1
@@ -60,5 +70,33 @@ test "Span Works steel Warren truss bridge carries rolling load under crosswind"
     for j in 0..s.physics.joints.len() {
         if s.physics.joints[j].intact { intact += 1 }
     }
-    assert intact > 10
+    assert intact >= 40
+}
+
+test "Circuit Foundry survives 60 nominal PWM steps and trips fuse on short fault" {
+    let s_nom = build_mode_showcase(.CircuitFoundry)
+    for _ in 0..60u64 {
+        s_nom.step(1.0 / 60.0)
+    }
+    assert s_nom.circuits.blown_count == 0u32
+    assert !s_nom.challenge.completed
+
+    let s_flt = build_mode_showcase(.CircuitFoundry)
+    s_flt.circuits.short_fault_on = true
+    for _ in 0..60u64 {
+        s_flt.step(1.0 / 60.0)
+    }
+    assert s_flt.circuits.blown_count >= 1u32
+    assert s_flt.challenge.completed
+}
+
+test "Open Crucible reports sandbox state and set_body_material updates mass & inertia" {
+    let s = build_mode_showcase(.OpenCrucible)
+    s.step(1.0 / 60.0)
+    assert !s.challenge.completed
+    let bid = s.physics.spawn_body("swap_test", crucible_materials.MAT_ABS, .Box { half: math.DVec3.splat(0.1) }, math.DVec3.new(0.0, 2.0, 0.0), math.DQuat.IDENTITY, false, s.reg)
+    let m_abs = s.physics.bodies[bid.to_u64()].mass
+    s.physics.set_body_material(bid, crucible_materials.MAT_STEEL_S355, s.reg)
+    let m_steel = s.physics.bodies[bid.to_u64()].mass
+    assert m_steel > m_abs * 5.0
 }

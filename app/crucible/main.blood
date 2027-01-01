@@ -1,11 +1,11 @@
-/// Crucible — Native 3D Multi-Physics Engineering Simulator Entry Point.
-/// Supports interactive desktop window mode AND headless GPU verification (`--headless-render`).
+/// Crucible v0.2.0 — Native 3D Multi-Physics Engineering Simulator Entry Point.
+/// Features true real-time 60 Hz animation (`WindowHost.now_ns()` + `scene.invalidate()`),
+/// native OS text rendering (`Scene.step_host_with`), runtime `CAP_EXTERNAL_TEX` fast upload
+/// on Windows/macOS, responsive viewport resizing, disk `.stl` loading, and headless benchmarks.
 namespace crucible
 
 pub const WIN_W: f32 = 1280.0
 pub const WIN_H: f32 = 720.0
-pub const VP_W: u32 = 938u32
-pub const VP_H: u32 = 574u32
 
 priv struct CliOpts {
     pub mode: crucible_modes.GameMode
@@ -14,7 +14,13 @@ priv struct CliOpts {
     pub trigger_detonate: bool
     pub open_settings: bool
     pub open_pcb: bool
+    pub open_stl_dialog: bool
+    pub fire_trebuchet: bool
+    pub strike_mission: bool
+    pub short_fault: bool
     pub sim_bench_only: bool
+    pub bench_render: bool
+    pub stl_path: str
 }
 
 priv fn parse_cli() -> CliOpts needs { std.sys.Env } {
@@ -25,7 +31,13 @@ priv fn parse_cli() -> CliOpts needs { std.sys.Env } {
         trigger_detonate: false
         open_settings: false
         open_pcb: false
+        open_stl_dialog: false
+        fire_trebuchet: false
+        strike_mission: false
+        short_fault: false
         sim_bench_only: false
+        bench_render: false
+        stl_path: ""
     }
     let i: u64 = 0
     while std.sys.Env.arg(i) is .Some(a) {
@@ -50,18 +62,84 @@ priv fn parse_cli() -> CliOpts needs { std.sys.Env } {
                 if (try std.num.parse_u64(v)).ok() is .Some(n) { opts.sim_steps = n }
                 i += 2; continue
             }
+        } else if a == "--stl" {
+            if std.sys.Env.arg(i + 1) is .Some(v) {
+                opts.stl_path = v
+                i += 2; continue
+            }
         } else if a == "--detonate" {
             opts.trigger_detonate = true
         } else if a == "--settings-open" {
             opts.open_settings = true
         } else if a == "--pcb-open" {
             opts.open_pcb = true
+        } else if a == "--stl-dialog" {
+            opts.open_stl_dialog = true
+        } else if a == "--fire-trebuchet" {
+            opts.fire_trebuchet = true
+        } else if a == "--strike" {
+            opts.strike_mission = true
+        } else if a == "--short-fault" {
+            opts.short_fault = true
         } else if a == "--sim-bench" {
             opts.sim_bench_only = true
+        } else if a == "--bench-render" {
+            opts.bench_render = true
         }
         i += 1
     }
     opts
+}
+
+priv fn compute_vp_size(win_w: f32, win_h: f32, show_pcb: bool) -> (u32, u32) {
+    let fw = std.f32.max(320.0, win_w - DOCK_W_PT)
+    let drawer = if show_pcb { PCB_DRAWER_H_PT } else { 0.0 }
+    let fh = std.f32.max(180.0, win_h - TOP_BAR_H_PT - TOOL_BAR_H_PT - drawer - HINT_BAR_H_PT)
+    (fw.to_u32(), fh.to_u32())
+}
+
+priv fn upload_vp_pixels(
+    mut sh: ui.Window,
+    use_external: bool,
+    cur_img: ui.ImageId,
+    rgba_buf: buf<u8>,
+    vp_w: u32,
+    vp_h: u32
+) -> ui.ImageId needs { ui.WindowHost } {
+    let bytes = (vp_w * vp_h * 4u32).to_u64()
+    let src: [u8] = std.buf.slice_u8(rgba_buf, 0u64, bytes)
+    if use_external {
+        if ui.ExternalSlot.new(1u32) is .Some(slot) {
+            let _ = sh.upload_external(slot, src, vp_w.to_u64(), vp_h.to_u64(), ui.PixelOrder.Rgba8)
+            return ui.ImageId.external(slot)
+        }
+    }
+    sh.replace_image(cur_img, src, vp_w.to_u64(), vp_h.to_u64())
+}
+
+priv fn load_disk_stl_into_app(mut app: CrucibleApp, path: str) needs { std.sys.Fs } {
+    let res = try std.sys.Fs.read(path)
+    match res {
+        .Ok(bytes) => {
+            let scale = stl_unit_scale(app.stl_unit)
+            let imp = app.session.import_stl_bytes(path, bytes.view_of(), app.session.selected_material_id, math.DVec3.new(0.0, 1.35, 0.4), scale)
+            match imp {
+                .Ok(bid) => {
+                    app.session.selected_body_id = bid.to_i32()
+                    app.show_stl_dialog = false
+                    app.stl_error = ""
+                    app.last_status_toast = "Loaded STL from disk (body #${bid})"
+                    app.dirty_render = true
+                }
+                .Err(e) => {
+                    app.stl_error = "STL parse failed: ${e}"
+                }
+            }
+        }
+        .Err(_) => {
+            app.stl_error = "Could not read file: ${path}"
+        }
+    }
 }
 
 pub fn main() -> u8 {
@@ -70,12 +148,15 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_crucible() -> u8 needs { std.sys.Env, std.sys.Stdio, ui.WindowHost, crucible_render.R3dNative } {
+priv fn run_crucible() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, crucible_render.R3dNative } {
     let cli = parse_cli()
 
     // Pure headless physics benchmark mode (no window required)
     if cli.sim_bench_only {
         let s = crucible_modes.build_mode_showcase(cli.mode)
+        if cli.fire_trebuchet { s.fire_trebuchet() }
+        if cli.strike_mission { s.launch_strike_mission() }
+        if cli.short_fault { s.circuits.short_fault_on = true }
         if cli.trigger_detonate {
             s.rc.armed = true
             s.rc.detonate_trigger = true
@@ -83,19 +164,52 @@ priv fn run_crucible() -> u8 needs { std.sys.Env, std.sys.Stdio, ui.WindowHost, 
         for _ in 0..cli.sim_steps {
             s.step(1.0 / 60.0)
         }
-        let summary = "Crucible Bench [${s.mode.title()}]: steps=${s.step_count} bodies=${s.physics.bodies.len()} fractures=${s.physics.total_fractures} det=${s.aero.total_detonations} power=${s.circuits.total_power_w.to_i64()}W challenge=${s.challenge.completed}\n"
+        let intact: u64 = 0
+        for j in 0..s.physics.joints.len() { if s.physics.joints[j].intact { intact += 1 } }
+        let summary = "Crucible Bench [${s.mode.title()}]: steps=${s.step_count} bodies=${s.physics.bodies.len()} intact=${intact}/${s.physics.joints.len()} fractures=${s.physics.total_fractures} det=${s.aero.total_detonations} blown=${s.circuits.blown_count} power=${s.circuits.total_power_w.to_i64()}W challenge=${s.challenge.completed}\n"
         let out_b: [u8] = summary
         let _ = try std.sys.Stdio.write_out(out_b)
         return 0u8
     }
 
+    // Headless 3D render throughput benchmark (60 frames at default resolution)
+    if cli.bench_render {
+        let .Some(ren_b) = crucible_render.Renderer3D.open() else {
+            std.sys.Stdio.eprintln("crucible: failed to initialize wgpu-native 3D PBR engine")
+            return 3u8
+        }
+        let s = crucible_modes.build_mode_showcase(cli.mode)
+        let cam = default_camera_for_mode(cli.mode)
+        let gfx = crucible_render.GraphicsSettings { overlay_mode: cli.overlay }
+        let bw = 950u32
+        let bh = 614u32
+        let bbytes = (bw * bh * 4u32).to_u64()
+        let bbuf: buf<u8> = std.buf.filled<u8>(bbytes, 0u8)
+        let t0 = ui.WindowHost.now_ns()
+        let frames: u64 = 60
+        let b_gen: u64 = 0u64
+        for _ in 0..frames {
+            s.step(1.0 / 60.0)
+            let dst: [u8] = std.buf.slice_u8_mut(mut bbuf, 0u64, bbytes)
+            let _ = render_session_frame(mut ren_b, mut b_gen, s, cam, gfx, -1i32, -1i32, bw, bh, mut dst)
+        }
+        let t1 = ui.WindowHost.now_ns()
+        let ms_total = if t1 > t0 { (t1 - t0).to_f64() / 1.0e6 } else { 0.0 }
+        let ms_avg = ms_total / frames.to_f64()
+        let msg = "Crucible Render Bench [${s.mode.title()}] ${bw}x${bh}: ${frames} frames in ${ms_total.to_i64()} ms (${(ms_avg * 10.0).to_i64() / 10} ms/frame)\n"
+        let out_b: [u8] = msg
+        let _ = try std.sys.Stdio.write_out(out_b)
+        ren_b.close()
+        return 0u8
+    }
+
     // Open native GPU window (`pkg/ui` handles --headless-render out.png --frames N automatically!)
-    let sh = ui.Window.open(WIN_W, WIN_H, "Crucible — 3D Multi-Physics Engineering Simulator", .Dark, ui.SurfaceMode.Standard {})
+    let sh = ui.Window.open(WIN_W, WIN_H, "Crucible v0.2 — 3D Multi-Physics Simulator", .Dark, ui.SurfaceMode.Standard { min_w_pt: 1024.0, min_h_pt: 640.0 })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("crucible: could not open native GPU window")
         return 2u8
     }
-    let _ = sh.font(ui.FACE_USER, "DejaVu Sans", 2u8)
+    let use_external = sh.has_cap(ui.CAP_EXTERNAL_TEX)
 
     // Initialize our wgpu-native HD Procedural PBR 3D Renderer
     let .Some(ren) = crucible_render.Renderer3D.open() else {
@@ -104,75 +218,170 @@ priv fn run_crucible() -> u8 needs { std.sys.Env, std.sys.Stdio, ui.WindowHost, 
         return 3u8
     }
 
-    let vp_bytes = (VP_W * VP_H * 4u32).to_u64()
-    let frame_rgba: buf<u8> = std.buf.filled<u8>(vp_bytes, 0u8)
+    let init_show_pcb = cli.mode is crucible_modes.GameMode.CircuitFoundry
+    let (init_vw, init_vh) = compute_vp_size(WIN_W, WIN_H, init_show_pcb)
+    let buf_cap = (init_vw * init_vh * 4u32).to_u64()
+    let frame_rgba: buf<u8> = std.buf.filled<u8>(buf_cap, 0u8)
 
-    let app = CrucibleApp.new(cli.mode, cli.overlay, ui.ImageId.none(), VP_W, VP_H)
-    if cli.open_settings { app.show_settings = true }
+    let app = CrucibleApp.new(cli.mode, cli.overlay, ui.ImageId.none(), init_vw, init_vh)
+    if cli.open_settings { app.dock_tab = .Settings }
     if cli.open_pcb { app.show_pcb_editor = true }
+    if cli.open_stl_dialog { app.show_stl_dialog = true }
+    if cli.fire_trebuchet { app.session.fire_trebuchet() }
+    if cli.strike_mission { app.session.launch_strike_mission() }
+    if cli.short_fault { app.session.circuits.short_fault_on = true }
+    if cli.stl_path != "" {
+        load_disk_stl_into_app(mut app, cli.stl_path)
+    }
 
-    // Pre-advance showcase simulation if requested via CLI (great for capturing mid-blast/mid-flight PNGs!)
+    // Recompute exact initial viewport after CLI flags
+    let (vw0, vh0) = compute_vp_size(WIN_W, WIN_H, app.show_pcb_editor)
+    app.vp_w = vw0
+    app.vp_h = vh0
+    let need0 = (vw0 * vh0 * 4u32).to_u64()
+    if need0 > buf_cap {
+        frame_rgba = std.buf.filled<u8>(need0, 0u8)
+        buf_cap = need0
+    }
+
+    // Pre-advance showcase simulation if requested via CLI (great for capturing mid-blast/mid-impact PNGs!)
+    let det_fired = false
     for step_i in 0..cli.sim_steps {
-        if cli.trigger_detonate && step_i == cli.sim_steps / 2 {
-            app.session.rc.armed = true
-            app.session.rc.detonate_trigger = true
+        if cli.trigger_detonate && !det_fired {
+            let at_bunker = if cli.mode is crucible_modes.GameMode.BlastRange && app.session.drone_body_id >= 0i32 {
+                let di = app.session.drone_body_id.to_u64()
+                di < app.session.physics.bodies.len() && app.session.physics.bodies[di].pos.x >= 1.45
+            } else {
+                step_i >= cli.sim_steps / 2
+            }
+            if at_bunker || step_i >= (cli.sim_steps * 3) / 4 {
+                app.session.rc.armed = true
+                app.session.rc.detonate_trigger = true
+                det_fired = true
+            }
         }
         app.session.step(1.0 / 60.0)
     }
 
     // Render initial 3D HD PBR frame and upload directly into native GPU texture!
     let _ = {
-        let dst: [u8] = std.buf.slice_u8_mut(mut frame_rgba, 0u64, vp_bytes)
-        render_session_frame(mut ren, app.session, app.cam, app.gfx, VP_W, VP_H, mut dst)
+        let dst: [u8] = std.buf.slice_u8_mut(mut frame_rgba, 0u64, need0)
+        render_session_frame(mut ren, mut app.last_scene_gen, app.session, app.cam_rig.current, app.gfx, app.session.selected_body_id, app.hover_body_id, app.vp_w, app.vp_h, mut dst)
     }
-    let vp_img = {
-        let src: [u8] = std.buf.slice_u8(frame_rgba, 0u64, vp_bytes)
-        sh.upload_image(src, VP_W.to_u64(), VP_H.to_u64())
-    }
-    app.viewport_img = vp_img
+    app.viewport_img = upload_vp_pixels(mut sh, use_external, ui.ImageId.none(), frame_rgba, app.vp_w, app.vp_h)
+    app.dirty_render = false
 
     let scene = ui.Scene.open<Msg>(128, WIN_W, WIN_H)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
-    let text = ui.OutlineText { advance: 8.2 }
 
-    // Initial layout & present
-    scene.input_with(mut app, .Tick { now_ns: 16_000_000u64 }, draw_app, on_msg)
-    let init_kind = scene.step_with(app, mut sh, text, draw_app)
+    // Initial layout & present with native OS fonts (DirectWrite / HarfBuzz+FreeType!)
+    scene.invalidate()
+    let init_kind = scene.step_host_with(app, mut sh, draw_app)
+    let prev_active = !app.session.paused
     if !(init_kind is ui.engine.FrameKind.Idle) {
-        let _ = sh.present(mut scene, init_kind, true)
+        let _ = sh.present(mut scene, init_kind, prev_active)
     }
 
-    // Main real-time 60 Hz simulation + HD PBR render + native UI loop
+    let last_ns = ui.WindowHost.now_ns()
+
+    // Main real-time 60 Hz animation + multi-physics + HD PBR render + native UI loop
     let open = true
     while open {
+        let wait_ms: u64 = if prev_active { 1u64 } else { 16u64 }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
-            sh.poll_inputs_with(16u64, mut into, mut scene, mut app, text, draw_app, on_msg)
+            sh.poll_inputs_with(wait_ms, mut into, mut scene, mut app, ui.OutlineText {}, draw_app, on_msg)
         }
-        if open {
-            app.frame_counter += 1
-            if !app.session.paused {
-                app.session.step(1.0 / 60.0)
-                app.dirty_render = true
-            }
-            if app.dirty_render {
-                let _ = {
-                    let dst: [u8] = std.buf.slice_u8_mut(mut frame_rgba, 0u64, vp_bytes)
-                    render_session_frame(mut ren, app.session, app.cam, app.gfx, VP_W, VP_H, mut dst)
-                }
-                let next_img = {
-                    let src: [u8] = std.buf.slice_u8(frame_rgba, 0u64, vp_bytes)
-                    sh.replace_image(app.viewport_img, src, VP_W.to_u64(), VP_H.to_u64())
-                }
-                app.viewport_img = next_img
-                app.dirty_render = false
-            }
-            scene.input_with(mut app, .Tick { now_ns: app.frame_counter * 16_666_667u64 }, draw_app, on_msg)
-            let kind = scene.step_with(app, mut sh, text, draw_app)
-            if !(kind is ui.engine.FrameKind.Idle) {
-                let _ = sh.present(mut scene, kind, true)
-            }
+        if !open { break }
+
+        // Handle pending disk STL import requested from the modal dialog
+        let stl_req: str = match app.pending_stl_load {
+            .Some(p) => p.clone()
+            .None => ""
         }
+        if stl_req != "" {
+            app.pending_stl_load = .None
+            load_disk_stl_into_app(mut app, stl_req)
+        }
+
+        // Compute real monotonic dt (marks fps_is_sim in headless --frames N where now_ns() == 0)
+        let now_ns = ui.WindowHost.now_ns()
+        app.fps_is_sim = (now_ns == 0u64 || last_ns == 0u64)
+        let dt: f64 = if now_ns > last_ns && last_ns > 0u64 {
+            let raw = (now_ns - last_ns).to_f64() / 1.0e9
+            if raw < 0.002 { 0.002 } else if raw > 0.05 { 0.05 } else { raw }
+        } else {
+            1.0 / 60.0
+        }
+        last_ns = now_ns
+        if !app.fps_is_sim {
+            let inst_fps = (1.0 / dt).to_f32()
+            app.fps_smooth = app.fps_smooth * 0.85 + inst_fps * 0.15
+        }
+        app.frame_counter += 1
+
+        // Responsive viewport tracking matching exact window size & PCB drawer state
+        let cur_win = scene.vp()
+        let (want_w, want_h) = compute_vp_size(cur_win.w, cur_win.h, app.show_pcb_editor)
+        if want_w != app.vp_w || want_h != app.vp_h {
+            app.vp_w = want_w
+            app.vp_h = want_h
+            let need = (want_w * want_h * 4u32).to_u64()
+            if need > buf_cap {
+                frame_rgba = std.buf.filled<u8>(need, 0u8)
+                buf_cap = need
+            }
+            app.dirty_render = true
+        }
+
+        // Active blowtorch tool continuous heating
+        if app.torch_active && app.torch_body_id >= 0i32 {
+            app.session.apply_torch(app.torch_body_id.to_u32(), dt)
+            app.dirty_render = true
+        }
+
+        // Step coupled multi-physics simulation (with continuous spring grab hold)
+        let stepped = false
+        if !app.session.paused {
+            if app.cam_rig.drag_mode == 3u8 && app.grab_body_id >= 0i32 {
+                app.session.physics.apply_spring_grab(app.grab_body_id.to_u32(), app.grab_target_pos, dt)
+            }
+            app.session.step(dt)
+            stepped = true
+        }
+
+        // Step smooth critically-damped camera rig (with optional drone chase target)
+        let drone_pos_opt: Option<math.DVec3> = if app.session.drone_body_id >= 0i32 && app.session.drone_body_id.to_u64() < app.session.physics.bodies.len() {
+            let db = app.session.physics.bodies[app.session.drone_body_id.to_u64()]
+            if db.alive { .Some(db.pos) } else { .None }
+        } else {
+            .None
+        }
+        let cam_moved = app.cam_rig.step(dt, drone_pos_opt)
+
+        // Render & upload 3D frame whenever simulation stepped, camera moved, or user interacted
+        if stepped || cam_moved || app.dirty_render {
+            let need = (app.vp_w * app.vp_h * 4u32).to_u64()
+            let _ = {
+                let dst: [u8] = std.buf.slice_u8_mut(mut frame_rgba, 0u64, need)
+                render_session_frame(mut ren, mut app.last_scene_gen, app.session, app.cam_rig.current, app.gfx, app.session.selected_body_id, app.hover_body_id, app.vp_w, app.vp_h, mut dst)
+            }
+            app.viewport_img = upload_vp_pixels(mut sh, use_external, app.viewport_img, frame_rgba, app.vp_w, app.vp_h)
+            app.dirty_render = false
+            scene.invalidate()
+        }
+
+        let active = !app.session.paused || app.cam_rig.is_moving() || app.dirty_render || scene.wants_frame()
+        if active != prev_active {
+            scene.invalidate()
+            prev_active = active
+        }
+
+        let kind = scene.step_host_with(app, mut sh, draw_app)
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+            let _ = sh.present(mut scene, kind, active)
+        }
+        let _ = sh.set_cursor(scene.cursor())
     }
 
     ren.close()

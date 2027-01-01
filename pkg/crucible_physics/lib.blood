@@ -100,6 +100,8 @@ pub struct RigidBody {
     pub is_static: bool
     pub is_debris: bool
     pub alive: bool
+    pub sleeping: bool
+    pub sleep_timer: f64
     pub fracture_gen: u32
     pub age_s: f64
     pub stl_part_idx: i32
@@ -114,6 +116,7 @@ pub enum JointKind {
         area_m2: f64
         stiffness: f64
         initial_rel_rot: math.DQuat
+        bond_normal_local: math.DVec3
     }
     /// Revolute axle hinge (drone motor shafts, trebuchet main axle, bridge pins, wheels).
     HingeAxle {
@@ -264,6 +267,8 @@ pub fn PhysicsWorld.spawn_body(
         is_static
         is_debris: false
         alive: true
+        sleeping: false
+        sleep_timer: 0.0
         fracture_gen: 0u32
         age_s: 0.0
         stl_part_idx: -1i32
@@ -296,8 +301,15 @@ pub fn PhysicsWorld.spawn_stl_part(
         )
     }
     let area: f64 = 0.0
-    for i in 0..part.cell_grid.cells.len() {
-        area += part.cell_grid.cells[i].surface_area_m2
+    for i in 0..part.mesh.triangles.len() {
+        let tri = part.mesh.triangles[i]
+        let cr = tri.v1.sub(tri.v0).cross(tri.v2.sub(tri.v0))
+        area += 0.5 * std.f64.sqrt(cr.dot(cr))
+    }
+    if area < 1.0e-6 {
+        for i in 0..part.cell_grid.cells.len() {
+            area += part.cell_grid.cells[i].surface_area_m2
+        }
     }
     if area < 1.0e-6 { area = shape_surface_area(.Box { half }) }
 
@@ -328,6 +340,8 @@ pub fn PhysicsWorld.spawn_stl_part(
         is_static
         is_debris: false
         alive: true
+        sleeping: false
+        sleep_timer: 0.0
         fracture_gen: 0u32
         age_s: 0.0
         stl_part_idx: stl_idx.to_i32()
@@ -346,9 +360,42 @@ pub fn PhysicsWorld.add_weld_joint(
 ) -> u32 {
     let ia = body_a.to_u64()
     let ib = body_b.to_u64()
+    let d_raw = w.bodies[ib].pos.sub(w.bodies[ia].pos)
+    // Choose the dominant world cardinal axis if bodies are nearly stacked/aligned (prevents staggered-brick shear skew!)
+    let ax = std.f64.abs(d_raw.x)
+    let ay = std.f64.abs(d_raw.y)
+    let az = std.f64.abs(d_raw.z)
+    let world_n = if ay >= ax * 0.65 && ay >= az * 0.65 {
+        math.DVec3.new(0.0, if d_raw.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+    } else if ax >= az {
+        math.DVec3.new(if d_raw.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+    } else {
+        math.DVec3.new(0.0, 0.0, if d_raw.z >= 0.0 { 1.0 } else { -1.0 })
+    }
+    w.add_weld_joint_normal(body_a, body_b, world_anchor, world_n, bond_material_id, area_m2)
+}
+
+/// Adds a breakable weld/mortar joint with an explicit world-space bond normal axis.
+pub fn PhysicsWorld.add_weld_joint_normal(
+    mut w: PhysicsWorld,
+    body_a: u32,
+    body_b: u32,
+    world_anchor: math.DVec3,
+    bond_normal_world: math.DVec3,
+    bond_material_id: u32,
+    area_m2: f64
+) -> u32 {
+    let ia = body_a.to_u64()
+    let ib = body_b.to_u64()
     let la = w.bodies[ia].rot.conjugate().mul_vec3(world_anchor.sub(w.bodies[ia].pos))
     let lb = w.bodies[ib].rot.conjugate().mul_vec3(world_anchor.sub(w.bodies[ib].pos))
     let rel_rot = w.bodies[ia].rot.conjugate().mul(w.bodies[ib].rot)
+    let bn = if bond_normal_world.dot(bond_normal_world) > 1.0e-10 {
+        bond_normal_world.normalize_or_zero()
+    } else {
+        math.DVec3.Y
+    }
+    let bond_normal_local = w.bodies[ia].rot.conjugate().mul_vec3(bn)
     let jid = w.joints.len().to_u32()
     w.joints.push(StructuralJoint {
         id: jid
@@ -361,6 +408,7 @@ pub fn PhysicsWorld.add_weld_joint(
             area_m2: std.f64.max(area_m2, 1.0e-6)
             stiffness: 0.85
             initial_rel_rot: rel_rot
+            bond_normal_local
         }
         intact: true
         axial_stress_pa: 0.0
@@ -432,10 +480,105 @@ pub fn PhysicsWorld.add_cable_joint(
     jid
 }
 
+/// Wakes a sleeping body so it immediately resumes simulation.
+pub fn PhysicsWorld.wake_body(mut w: PhysicsWorld, body_id: u32) {
+    let idx = body_id.to_u64()
+    if idx < w.bodies.len() && w.bodies[idx].alive && !w.bodies[idx].is_static {
+        w.bodies[idx].sleeping = false
+        w.bodies[idx].sleep_timer = 0.0
+    }
+}
+
+/// Safely removes a body and breaks any joints attached to it.
+pub fn PhysicsWorld.remove_body(mut w: PhysicsWorld, body_id: u32) {
+    let idx = body_id.to_u64()
+    if idx >= w.bodies.len() || !w.bodies[idx].alive { return }
+    w.bodies[idx].alive = false
+    for ji in 0..w.joints.len() {
+        if w.joints[ji].body_a == body_id || w.joints[ji].body_b == body_id {
+            w.joints[ji].intact = false
+        }
+    }
+    w.enforce_debris_budget()
+}
+
+/// Toggles a body between pinned (static) and dynamic.
+pub fn PhysicsWorld.toggle_static(mut w: PhysicsWorld, body_id: u32) -> bool {
+    let idx = body_id.to_u64()
+    if idx >= w.bodies.len() || !w.bodies[idx].alive { return false }
+    let next_static = !w.bodies[idx].is_static
+    w.bodies[idx].is_static = next_static
+    if next_static {
+        w.bodies[idx].inv_mass = 0.0
+        w.bodies[idx].inv_inertia_local = math.DVec3.ZERO
+        w.bodies[idx].vel = math.DVec3.ZERO
+        w.bodies[idx].ang_vel = math.DVec3.ZERO
+        w.bodies[idx].sleeping = true
+    } else {
+        let m = std.f64.max(w.bodies[idx].mass, 1.0e-6)
+        let inert = w.bodies[idx].inertia_local
+        w.bodies[idx].inv_mass = 1.0 / m
+        w.bodies[idx].inv_inertia_local = math.DVec3.new(
+            1.0 / std.f64.max(inert.x, 1.0e-9),
+            1.0 / std.f64.max(inert.y, 1.0e-9),
+            1.0 / std.f64.max(inert.z, 1.0e-9),
+        )
+        w.bodies[idx].sleeping = false
+        w.bodies[idx].sleep_timer = 0.0
+    }
+    next_static
+}
+
+/// Assigns a new physical material to a body and recomputes its exact mass & inertia tensor.
+pub fn PhysicsWorld.set_body_material(
+    mut w: PhysicsWorld,
+    body_id: u32,
+    mat_id: u32,
+    reg: crucible_materials.MaterialRegistry
+) -> bool {
+    let idx = body_id.to_u64()
+    if idx >= w.bodies.len() || !w.bodies[idx].alive { return false }
+    let .Some(props) = reg.get_props(mat_id) else { return false }
+    let old_mass = std.f64.max(w.bodies[idx].mass, 1.0e-6)
+    let stl_idx = w.bodies[idx].stl_part_idx
+    let new_mass = old_mass
+    let new_inertia = w.bodies[idx].inertia_local
+    if stl_idx >= 0i32 && stl_idx.to_u64() < w.stl_parts.len() {
+        let si = stl_idx.to_u64()
+        let vol = std.f64.max(w.stl_parts[si].mass_props.volume_m3, 1.0e-9)
+        new_mass = std.f64.max(props.density * vol, 1.0e-6)
+        let ratio = new_mass / old_mass
+        new_inertia = w.bodies[idx].inertia_local.scale(ratio)
+        w.stl_parts[si].material_id = mat_id
+        w.stl_parts[si].mass_props.mass_kg = new_mass
+        w.stl_parts[si].mass_props.inertia_diag = new_inertia
+    } else {
+        let vol = std.f64.max(shape_volume(w.bodies[idx].shape), 1.0e-9)
+        new_mass = std.f64.max(props.density * vol, 1.0e-6)
+        new_inertia = shape_inertia_diag(w.bodies[idx].shape, new_mass)
+    }
+    w.bodies[idx].material_id = mat_id
+    w.bodies[idx].mass = new_mass
+    w.bodies[idx].inertia_local = new_inertia
+    if !w.bodies[idx].is_static {
+        w.bodies[idx].inv_mass = 1.0 / new_mass
+        w.bodies[idx].inv_inertia_local = math.DVec3.new(
+            1.0 / std.f64.max(new_inertia.x, 1.0e-9),
+            1.0 / std.f64.max(new_inertia.y, 1.0e-9),
+            1.0 / std.f64.max(new_inertia.z, 1.0e-9),
+        )
+        w.bodies[idx].sleeping = false
+        w.bodies[idx].sleep_timer = 0.0
+    }
+    true
+}
+
 /// Applies an external world-space force at a world-space point (adds force and r x F torque).
 pub fn PhysicsWorld.apply_force_at_point(mut w: PhysicsWorld, body_id: u32, force: math.DVec3, world_pt: math.DVec3) {
     let idx = body_id.to_u64()
     if idx >= w.bodies.len() || !w.bodies[idx].alive || w.bodies[idx].is_static { return }
+    w.bodies[idx].sleeping = false
+    w.bodies[idx].sleep_timer = 0.0
     let r = world_pt.sub(w.bodies[idx].pos)
     w.bodies[idx].force = w.bodies[idx].force.add(force)
     w.bodies[idx].torque = w.bodies[idx].torque.add(r.cross(force))
@@ -445,6 +588,8 @@ pub fn PhysicsWorld.apply_force_at_point(mut w: PhysicsWorld, body_id: u32, forc
 pub fn PhysicsWorld.apply_impulse_at_point(mut w: PhysicsWorld, body_id: u32, impulse: math.DVec3, world_pt: math.DVec3) {
     let idx = body_id.to_u64()
     if idx >= w.bodies.len() || !w.bodies[idx].alive || w.bodies[idx].is_static { return }
+    w.bodies[idx].sleeping = false
+    w.bodies[idx].sleep_timer = 0.0
     let inv_m = w.bodies[idx].inv_mass
     w.bodies[idx].vel = w.bodies[idx].vel.add(impulse.scale(inv_m))
     let r = world_pt.sub(w.bodies[idx].pos)
@@ -454,4 +599,152 @@ pub fn PhysicsWorld.apply_impulse_at_point(mut w: PhysicsWorld, body_id: u32, im
     let d_omega_local = math.DVec3.new(local_imp.x * inv_i.x, local_imp.y * inv_i.y, local_imp.z * inv_i.z)
     let d_omega_world = w.bodies[idx].rot.mul_vec3(d_omega_local)
     w.bodies[idx].ang_vel = w.bodies[idx].ang_vel.add(d_omega_world)
+}
+
+/// Gently pulls a grabbed dynamic body toward `target_pos` using a critically damped spring.
+pub fn PhysicsWorld.apply_spring_grab(mut w: PhysicsWorld, body_id: u32, target_pos: math.DVec3, dt: f64) {
+    let idx = body_id.to_u64()
+    if idx >= w.bodies.len() || !w.bodies[idx].alive || w.bodies[idx].is_static { return }
+    w.bodies[idx].sleeping = false
+    w.bodies[idx].sleep_timer = 0.0
+    let err = target_pos.sub(w.bodies[idx].pos)
+    let m = std.f64.max(w.bodies[idx].mass, 0.05)
+    let kp = 95.0 * m
+    let kd = 18.0 * m
+    let f = err.scale(kp).sub(w.bodies[idx].vel.scale(kd)).sub(w.config.gravity.scale(m))
+    let max_f = 220.0 * m
+    let flen = std.f64.sqrt(f.dot(f))
+    let fc = if flen > max_f { f.scale(max_f / flen) } else { f }
+    w.bodies[idx].force = w.bodies[idx].force.add(fc)
+    w.bodies[idx].ang_vel = w.bodies[idx].ang_vel.scale(std.f64.max(0.0, 1.0 - 4.0 * dt))
+}
+
+/// Hit record returned by `PhysicsWorld.raycast`.
+@derive(Copy)
+pub struct RaycastHit {
+    pub body_id: i32
+    pub dist: f64
+    pub point: math.DVec3
+    pub normal: math.DVec3
+    pub hit_ground: bool
+}
+
+priv fn ray_obb_intersect(
+    orig_loc: math.DVec3,
+    dir_loc: math.DVec3,
+    half: math.DVec3,
+    max_d: f64
+) -> Option<(f64, math.DVec3)> {
+    let tmin: f64 = 0.0
+    let tmax: f64 = max_d
+    let n_hit = math.DVec3.Y
+
+    // X slab
+    if std.f64.abs(dir_loc.x) < 1.0e-8 {
+        if orig_loc.x < -half.x || orig_loc.x > half.x { return .None }
+    } else {
+        let inv = 1.0 / dir_loc.x
+        let t1 = (-half.x - orig_loc.x) * inv
+        let t2 = (half.x - orig_loc.x) * inv
+        let s: f64 = -1.0
+        if t1 > t2 { let tmp = t1; t1 = t2; t2 = tmp; s = 1.0 }
+        if t1 > tmin { tmin = t1; n_hit = math.DVec3.new(s, 0.0, 0.0) }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return .None }
+    }
+    // Y slab
+    if std.f64.abs(dir_loc.y) < 1.0e-8 {
+        if orig_loc.y < -half.y || orig_loc.y > half.y { return .None }
+    } else {
+        let inv = 1.0 / dir_loc.y
+        let t1 = (-half.y - orig_loc.y) * inv
+        let t2 = (half.y - orig_loc.y) * inv
+        let s: f64 = -1.0
+        if t1 > t2 { let tmp = t1; t1 = t2; t2 = tmp; s = 1.0 }
+        if t1 > tmin { tmin = t1; n_hit = math.DVec3.new(0.0, s, 0.0) }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return .None }
+    }
+    // Z slab
+    if std.f64.abs(dir_loc.z) < 1.0e-8 {
+        if orig_loc.z < -half.z || orig_loc.z > half.z { return .None }
+    } else {
+        let inv = 1.0 / dir_loc.z
+        let t1 = (-half.z - orig_loc.z) * inv
+        let t2 = (half.z - orig_loc.z) * inv
+        let s: f64 = -1.0
+        if t1 > t2 { let tmp = t1; t1 = t2; t2 = tmp; s = 1.0 }
+        if t1 > tmin { tmin = t1; n_hit = math.DVec3.new(0.0, 0.0, s) }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return .None }
+    }
+    if tmin > 0.0 && tmin <= max_d {
+        .Some((tmin, n_hit))
+    } else {
+        .None
+    }
+}
+
+priv fn ray_sphere_intersect(orig_loc: math.DVec3, dir_loc: math.DVec3, r: f64, max_d: f64) -> Option<(f64, math.DVec3)> {
+    let b = orig_loc.dot(dir_loc)
+    let c = orig_loc.dot(orig_loc) - r * r
+    let disc = b * b - c
+    if disc < 0.0 { return .None }
+    let t = -b - std.f64.sqrt(disc)
+    if t > 0.0 && t <= max_d {
+        let n = orig_loc.add(dir_loc.scale(t)).normalize_or_zero()
+        .Some((t, n))
+    } else {
+        .None
+    }
+}
+
+/// Casts a world-space ray against all alive rigid bodies and the proving-ground floor plane.
+pub fn PhysicsWorld.raycast(w: PhysicsWorld, orig: math.DVec3, dir: math.DVec3, max_dist: f64) -> Option<RaycastHit> {
+    let dlen = std.f64.sqrt(dir.dot(dir))
+    if dlen < 1.0e-9 { return .None }
+    let d = dir.scale(1.0 / dlen)
+    let best_d = max_dist
+    let best_hit: Option<RaycastHit> = .None
+
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if !b.alive { continue }
+        let q_inv = b.rot.conjugate()
+        let o_loc = q_inv.mul_vec3(orig.sub(b.pos))
+        let d_loc = q_inv.mul_vec3(d)
+        let hit_opt = match b.shape {
+            .Box { half } => ray_obb_intersect(o_loc, d_loc, half, best_d)
+            .Sphere { radius } => ray_sphere_intersect(o_loc, d_loc, radius, best_d)
+            .Cylinder { radius, half_height } => ray_obb_intersect(o_loc, d_loc, math.DVec3.new(radius, half_height, radius), best_d)
+            .StlMesh { half, .. } => ray_obb_intersect(o_loc, d_loc, half, best_d)
+        }
+        if hit_opt is .Some((t, n_loc)) {
+            if t < best_d {
+                best_d = t
+                best_hit = .Some(RaycastHit {
+                    body_id: b.id.to_i32()
+                    dist: t
+                    point: orig.add(d.scale(t))
+                    normal: b.rot.mul_vec3(n_loc).normalize_or_zero()
+                    hit_ground: false
+                })
+            }
+        }
+    }
+
+    // Check proving-ground plane y = ground_y
+    if std.f64.abs(d.y) > 1.0e-6 {
+        let tg = (w.config.ground_y - orig.y) / d.y
+        if tg > 0.0 && tg < best_d {
+            best_hit = .Some(RaycastHit {
+                body_id: -1i32
+                dist: tg
+                point: orig.add(d.scale(tg))
+                normal: math.DVec3.Y
+                hit_ground: true
+            })
+        }
+    }
+    best_hit
 }

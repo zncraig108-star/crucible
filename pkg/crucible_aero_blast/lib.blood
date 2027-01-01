@@ -14,8 +14,8 @@ pub struct WindConfig {
 
 pub fn WindConfig.calm() -> WindConfig {
     WindConfig {
-        base_wind: math.DVec3.new(1.5, 0.0, 0.4)
-        gust_amplitude: 1.2
+        base_wind: math.DVec3.ZERO
+        gust_amplitude: 0.0
         turbulence_freq: 0.5
         sea_level_density: 1.225
         enabled: true
@@ -33,6 +33,7 @@ pub struct RotorProp {
     pub cq: f64           // torque coefficient (~0.014)
     pub spin_dir: f64     // +1.0 CW, -1.0 CCW
     pub rpm: f64
+    pub phase_rad: f64
     pub last_thrust_n: f64
     pub last_torque_nm: f64
     pub downwash_m_s: f64
@@ -108,6 +109,7 @@ pub fn AeroBlastWorld.add_rotor(
         cq: 0.015
         spin_dir
         rpm: 0.0
+        phase_rad: id.to_f64() * 0.85
         last_thrust_n: 0.0
         last_torque_nm: 0.0
         downwash_m_s: 0.0
@@ -204,6 +206,7 @@ pub fn AeroBlastWorld.step(
         ab.rotors[ri].last_thrust_n = thrust
         ab.rotors[ri].last_torque_nm = torque
         ab.rotors[ri].downwash_m_s = downwash
+        ab.rotors[ri].phase_rad += ab.rotors[ri].spin_dir * rpm * (6.283185307179586 / 60.0) * dt
 
         let world_axis = world.bodies[bi].rot.mul_vec3(ab.rotors[ri].local_axis).normalize_or_zero()
         let world_pos = world.bodies[bi].pos.add(world.bodies[bi].rot.mul_vec3(ab.rotors[ri].local_pos))
@@ -211,6 +214,21 @@ pub fn AeroBlastWorld.step(
         // Reaction yaw torque opposing rotor spin
         let yaw_torque = world_axis.scale(-ab.rotors[ri].spin_dir * torque)
         world.bodies[bi].torque = world.bodies[bi].torque.add(yaw_torque)
+
+        // Emit subtle translucent prop-wash slipstream puffs when rotors spin fast
+        if rpm > 1800.0 && (next_rand_signed(mut ab) > 0.72) {
+            let rx = next_rand_signed(mut ab) * r * 0.7
+            let rz = next_rand_signed(mut ab) * r * 0.7
+            ab.emit_particle(SimParticle {
+                pos: world_pos.add(math.DVec3.new(rx, -0.02, rz))
+                vel: world_axis.scale(-downwash * 0.55).add(ab.wind.base_wind.scale(0.35))
+                size_m: (r * 0.55).to_f32()
+                age_s: 0.0
+                max_age_s: 0.36
+                kind: PARTICLE_AIRFLOW
+                temp_k: 295.0
+            })
+        }
     }
 
     // 2. Bluff-body aerodynamic drag + global wind gusts on every dynamic rigid body
@@ -286,15 +304,14 @@ pub fn AeroBlastWorld.step(
     for wi in 0..ab.waves.len() {
         if !ab.waves[wi].active { continue }
         ab.waves[wi].age_s += dt
-        // Shockwave expands at ~450 m/s (supersonic near source, decaying to sonic 343 m/s)
         ab.waves[wi].radius_m += 380.0 * dt
         if ab.waves[wi].radius_m >= ab.waves[wi].max_radius_m {
             ab.waves[wi].active = false
         }
     }
 
-    // 5. Advance atmospheric fire, smoke, spark, and shockwave particles
-    let kept: Vec<SimParticle> = Vec.with_capacity<SimParticle>(ab.particles.len())
+    // 5. Advance atmospheric fire, smoke, spark, shockwave & airflow particles in-place (zero allocation)
+    let write_i: u64 = 0
     for pi in 0..ab.particles.len() {
         let p = ab.particles[pi]
         p.age_s += dt.to_f32()
@@ -304,22 +321,30 @@ pub fn AeroBlastWorld.step(
             p.vel = p.vel.add(world.config.gravity.scale(dt))
             p.vel = p.vel.scale(std.f64.max(0.0, 1.0 - 1.2 * dt))
         } else if p.kind == PARTICLE_FIREBALL || p.kind == PARTICLE_SMOKE {
-            // Buoyant rise + wind advection + expansion
-            let buoy = if p.kind == PARTICLE_FIREBALL { 6.5 } else { 2.2 }
+            let buoy = if p.kind == PARTICLE_FIREBALL { 5.2 } else { 2.0 }
             p.vel = p.vel.add(math.DVec3.new(0.0, buoy * dt, 0.0))
-            p.vel = p.vel.add(wv.sub(p.vel).scale(std.f64.min(1.0, 1.8 * dt)))
-            p.size_m += (if p.kind == PARTICLE_FIREBALL { 2.4 } else { 1.4 }) * dt.to_f32()
+            p.vel = p.vel.add(wv.sub(p.vel).scale(std.f64.min(1.0, 2.2 * dt)))
+            p.size_m += (if p.kind == PARTICLE_FIREBALL { 1.15 } else { 0.85 }) * dt.to_f32()
         } else if p.kind == PARTICLE_SHOCKWAVE {
-            p.size_m += 18.0 * dt.to_f32()
+            p.size_m += 14.0 * dt.to_f32()
+        } else if p.kind == PARTICLE_AIRFLOW {
+            p.size_m += 0.35 * dt.to_f32()
         }
         p.pos = p.pos.add(p.vel.scale(dt))
-        if p.pos.y < world.config.ground_y + 0.05 {
-            p.pos = math.DVec3.new(p.pos.x, world.config.ground_y + 0.05, p.pos.z)
-            if p.vel.y < 0.0 { p.vel = math.DVec3.new(p.vel.x * 0.5, -p.vel.y * 0.3, p.vel.z * 0.5) }
+        if p.pos.y < world.config.ground_y + 0.04 {
+            p.pos = math.DVec3.new(p.pos.x, world.config.ground_y + 0.04, p.pos.z)
+            if p.kind == PARTICLE_AIRFLOW {
+                p.vel = math.DVec3.new(p.vel.x * 1.4, 0.0, p.vel.z * 1.4)
+            } else if p.vel.y < 0.0 {
+                p.vel = math.DVec3.new(p.vel.x * 0.5, -p.vel.y * 0.3, p.vel.z * 0.5)
+            }
         }
-        kept.push(p)
+        ab.particles[write_i] = p
+        write_i += 1
     }
-    ab.particles = kept
+    while ab.particles.len() > write_i {
+        let _ = (try ab.particles.pop()).ok()
+    }
 }
 
 /// Executes a physically scaled energetic detonation (C4, TNT, Black Powder, PETN, ANFO, Thermite):
@@ -402,8 +427,8 @@ pub fn detonate_body(
         let impulse_mag = spec_imp * exposed_area
         let impulse_vec = dir.scale(impulse_mag).add(math.DVec3.new(0.0, impulse_mag * 0.18, 0.0))
 
-        // Thermal fireball flash heating
-        thermo.inject_heat(world.bodies[i].id, -1i32, 3.5e6 * tnt_equiv / (dist * dist))
+        // Thermal fireball flash heating (dt-independent Joules!)
+        thermo.inject_energy_j(world.bodies[i].id, 6.0e4 * tnt_equiv / (dist * dist))
 
         // Check structural blast overpressure fracture (brittle masonry/concrete/glass shatter cleanly!)
         let .Some(bmat) = reg.get_props(world.bodies[i].material_id) else { continue }
@@ -438,53 +463,56 @@ pub fn detonate_body(
         let _ = world.fracture_body(to_fracture[fi], frac_dirs[fi], frac_speeds[fi], reg)
     }
 
-    // Emit dramatic HDR fireball, shockwave shell, dark smoke plume, and bright sparks!
+    // Emit dramatic HDR fireball, double shockwave shells, billowing smoke plume, and dense sparks!
     ab.emit_particle(SimParticle {
-        pos: origin, vel: math.DVec3.ZERO, size_m: 0.4, age_s: 0.0, max_age_s: 0.35, kind: PARTICLE_SHOCKWAVE, temp_k: 2200.0
+        pos: origin, vel: math.DVec3.ZERO, size_m: 0.45, age_s: 0.0, max_age_s: 0.38, kind: PARTICLE_SHOCKWAVE, temp_k: 2600.0
     })
-    for _ in 0..18u64 {
+    ab.emit_particle(SimParticle {
+        pos: origin.add(math.DVec3.new(0.0, 0.12, 0.0)), vel: math.DVec3.ZERO, size_m: 0.85, age_s: 0.0, max_age_s: 0.52, kind: PARTICLE_SHOCKWAVE, temp_k: 1850.0
+    })
+    for _ in 0..22u64 {
         let rx = next_rand_signed(mut ab)
         let ry = std.f64.abs(next_rand_signed(mut ab)) + 0.2
         let rz = next_rand_signed(mut ab)
         let dir = math.DVec3.new(rx, ry, rz).normalize_or_zero()
         ab.emit_particle(SimParticle {
-            pos: origin.add(dir.scale(0.15))
-            vel: dir.scale(6.0 + 8.0 * std.f64.abs(next_rand_signed(mut ab)))
-            size_m: 0.45
+            pos: origin.add(dir.scale(0.18))
+            vel: dir.scale(5.5 + 9.0 * std.f64.abs(next_rand_signed(mut ab)))
+            size_m: 0.52
             age_s: 0.0
-            max_age_s: 0.85
+            max_age_s: 0.92
             kind: PARTICLE_FIREBALL
-            temp_k: 2800.0
+            temp_k: 2950.0
         })
     }
-    for _ in 0..24u64 {
+    for _ in 0..28u64 {
         let rx = next_rand_signed(mut ab)
         let ry = std.f64.abs(next_rand_signed(mut ab)) + 0.3
         let rz = next_rand_signed(mut ab)
         let dir = math.DVec3.new(rx, ry, rz).normalize_or_zero()
         ab.emit_particle(SimParticle {
-            pos: origin.add(dir.scale(0.25))
-            vel: dir.scale(3.0 + 5.0 * std.f64.abs(next_rand_signed(mut ab)))
-            size_m: 0.55
+            pos: origin.add(dir.scale(0.28))
+            vel: dir.scale(2.8 + 5.6 * std.f64.abs(next_rand_signed(mut ab)))
+            size_m: 0.62
             age_s: 0.0
-            max_age_s: 3.2
+            max_age_s: 3.4
             kind: PARTICLE_SMOKE
-            temp_k: 520.0
+            temp_k: 560.0
         })
     }
-    for _ in 0..28u64 {
+    for _ in 0..44u64 {
         let rx = next_rand_signed(mut ab)
         let ry = std.f64.abs(next_rand_signed(mut ab)) + 0.1
         let rz = next_rand_signed(mut ab)
         let dir = math.DVec3.new(rx, ry, rz).normalize_or_zero()
         ab.emit_particle(SimParticle {
             pos: origin
-            vel: dir.scale(14.0 + 22.0 * std.f64.abs(next_rand_signed(mut ab)))
-            size_m: 0.07
+            vel: dir.scale(14.0 + 24.0 * std.f64.abs(next_rand_signed(mut ab)))
+            size_m: 0.08
             age_s: 0.0
-            max_age_s: 1.4
+            max_age_s: 1.55
             kind: PARTICLE_SPARK
-            temp_k: 2600.0
+            temp_k: 2700.0
         })
     }
 }

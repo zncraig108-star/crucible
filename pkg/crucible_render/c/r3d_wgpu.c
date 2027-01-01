@@ -25,6 +25,8 @@ typedef struct FrameUniformGpu {
     float light_view_proj[16];
     float cam_pos[4];
     float sun_dir[4];
+    float cam_right[4];
+    float cam_up[4];
     float params0[4];
     float params1[4];
     float params2[4];
@@ -61,7 +63,8 @@ typedef struct R3dCtx {
     WGPURenderPipeline shadow_pso;
     WGPURenderPipeline sky_pso;
     WGPURenderPipeline pbr_pso;
-    WGPURenderPipeline particle_pso;
+    WGPURenderPipeline particle_alpha_pso;
+    WGPURenderPipeline particle_add_pso;
     WGPURenderPipeline post_pso;
     uint32_t pso_msaa;
 
@@ -74,6 +77,8 @@ typedef struct R3dCtx {
     size_t inst_cap;
     WGPUBuffer part_buf;
     size_t part_cap;
+    R3dParticle *part_tmp;
+    size_t part_tmp_cap;
 
     // Shadow target
     WGPUTexture shadow_tex;
@@ -91,13 +96,18 @@ typedef struct R3dCtx {
     uint32_t cur_int_h;
     uint32_t cur_msaa;
 
-    // Output BGRA8 target (out_width x out_height) + staging readback buffer
+    // Output RGBA8 target (out_width x out_height) + staging readback buffer
     WGPUTexture out_tex;
     WGPUTextureView out_view;
     WGPUBuffer readback_buf;
     size_t readback_cap;
     uint32_t cur_out_w;
     uint32_t cur_out_h;
+
+    WGPUBindGroup shadow_bg;
+    WGPUBindGroup main_bg;
+    WGPUBindGroup post_bg;
+    uint32_t bg_dirty;
 
     MeshSlot meshes[R3D_MAX_MESHES];
 } R3dCtx;
@@ -143,7 +153,8 @@ static WGPUShaderModule create_wgsl_module(WGPUDevice dev, const char *code, con
 static bool rebuild_color_pipelines(R3dCtx *ctx, uint32_t msaa) {
     if (ctx->sky_pso) { wgpuRenderPipelineRelease(ctx->sky_pso); ctx->sky_pso = NULL; }
     if (ctx->pbr_pso) { wgpuRenderPipelineRelease(ctx->pbr_pso); ctx->pbr_pso = NULL; }
-    if (ctx->particle_pso) { wgpuRenderPipelineRelease(ctx->particle_pso); ctx->particle_pso = NULL; }
+    if (ctx->particle_alpha_pso) { wgpuRenderPipelineRelease(ctx->particle_alpha_pso); ctx->particle_alpha_pso = NULL; }
+    if (ctx->particle_add_pso) { wgpuRenderPipelineRelease(ctx->particle_add_pso); ctx->particle_add_pso = NULL; }
 
     WGPUColorTargetState hdr_target = WGPU_COLOR_TARGET_STATE_INIT;
     hdr_target.format = WGPUTextureFormat_RGBA16Float;
@@ -216,7 +227,7 @@ static bool rebuild_color_pipelines(R3dCtx *ctx, uint32_t msaa) {
         ctx->pbr_pso = wgpuDeviceCreateRenderPipeline(ctx->device, &pd);
     }
 
-    // 3. Emissive/Alpha Particle pipeline
+    // 3a. Alpha-blended particle pipeline (back-to-front smoke & airflow)
     {
         WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
         blend.color.operation = WGPUBlendOperation_Add;
@@ -233,7 +244,7 @@ static bool rebuild_color_pipelines(R3dCtx *ctx, uint32_t msaa) {
 
         WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
         fs.module = ctx->pbr_mod;
-        fs.entryPoint = sv_cstr("particle_fs");
+        fs.entryPoint = sv_cstr("particle_alpha_fs");
         fs.targetCount = 1;
         fs.targets = &pt_target;
 
@@ -243,7 +254,7 @@ static bool rebuild_color_pipelines(R3dCtx *ctx, uint32_t msaa) {
         ds.depthCompare = WGPUCompareFunction_Less;
 
         WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        pd.label = sv_cstr("crucible_particle_pso");
+        pd.label = sv_cstr("crucible_particle_alpha_pso");
         pd.layout = ctx->main_pl;
         pd.vertex.module = ctx->pbr_mod;
         pd.vertex.entryPoint = sv_cstr("particle_vs");
@@ -253,11 +264,51 @@ static bool rebuild_color_pipelines(R3dCtx *ctx, uint32_t msaa) {
         pd.multisample.mask = 0xFFFFFFFFu;
         pd.depthStencil = &ds;
         pd.fragment = &fs;
-        ctx->particle_pso = wgpuDeviceCreateRenderPipeline(ctx->device, &pd);
+        ctx->particle_alpha_pso = wgpuDeviceCreateRenderPipeline(ctx->device, &pd);
+    }
+
+    // 3b. Additive HDR particle pipeline (fireballs, sparks, shockwaves)
+    {
+        WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
+        blend.color.operation = WGPUBlendOperation_Add;
+        blend.color.srcFactor = WGPUBlendFactor_One;
+        blend.color.dstFactor = WGPUBlendFactor_One;
+        blend.alpha.operation = WGPUBlendOperation_Add;
+        blend.alpha.srcFactor = WGPUBlendFactor_One;
+        blend.alpha.dstFactor = WGPUBlendFactor_One;
+
+        WGPUColorTargetState pt_target = WGPU_COLOR_TARGET_STATE_INIT;
+        pt_target.format = WGPUTextureFormat_RGBA16Float;
+        pt_target.blend = &blend;
+        pt_target.writeMask = WGPUColorWriteMask_All;
+
+        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+        fs.module = ctx->pbr_mod;
+        fs.entryPoint = sv_cstr("particle_add_fs");
+        fs.targetCount = 1;
+        fs.targets = &pt_target;
+
+        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+        ds.format = WGPUTextureFormat_Depth32Float;
+        ds.depthWriteEnabled = WGPUOptionalBool_False;
+        ds.depthCompare = WGPUCompareFunction_Less;
+
+        WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        pd.label = sv_cstr("crucible_particle_add_pso");
+        pd.layout = ctx->main_pl;
+        pd.vertex.module = ctx->pbr_mod;
+        pd.vertex.entryPoint = sv_cstr("particle_vs");
+        pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        pd.primitive.cullMode = WGPUCullMode_None;
+        pd.multisample.count = msaa;
+        pd.multisample.mask = 0xFFFFFFFFu;
+        pd.depthStencil = &ds;
+        pd.fragment = &fs;
+        ctx->particle_add_pso = wgpuDeviceCreateRenderPipeline(ctx->device, &pd);
     }
 
     ctx->pso_msaa = msaa;
-    return ctx->sky_pso && ctx->pbr_pso && ctx->particle_pso;
+    return ctx->sky_pso && ctx->pbr_pso && ctx->particle_alpha_pso && ctx->particle_add_pso;
 }
 
 static void ensure_shadow_target(R3dCtx *ctx, uint32_t res) {
@@ -280,6 +331,7 @@ static void ensure_shadow_target(R3dCtx *ctx, uint32_t res) {
     ctx->shadow_tex = wgpuDeviceCreateTexture(ctx->device, &td);
     ctx->shadow_view = wgpuTextureCreateView(ctx->shadow_tex, NULL);
     ctx->cur_shadow_res = res;
+    ctx->bg_dirty = 1;
 }
 
 static void ensure_hdr_targets(R3dCtx *ctx, uint32_t w, uint32_t h, uint32_t msaa) {
@@ -329,6 +381,7 @@ static void ensure_hdr_targets(R3dCtx *ctx, uint32_t w, uint32_t h, uint32_t msa
     ctx->cur_int_w = w;
     ctx->cur_int_h = h;
     ctx->cur_msaa = msaa;
+    ctx->bg_dirty = 1;
     if (ctx->pso_msaa != msaa) rebuild_color_pipelines(ctx, msaa);
 }
 
@@ -344,7 +397,7 @@ static void ensure_out_target(R3dCtx *ctx, uint32_t w, uint32_t h) {
     if (ctx->readback_buf) { wgpuBufferRelease(ctx->readback_buf); ctx->readback_buf = NULL; ctx->readback_cap = 0; }
 
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    td.label = sv_cstr("crucible_out_bgra");
+    td.label = sv_cstr("crucible_out_rgba");
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
     td.dimension = WGPUTextureDimension_2D;
     td.size.width = w;
@@ -366,9 +419,9 @@ static void ensure_out_target(R3dCtx *ctx, uint32_t w, uint32_t h) {
     ctx->cur_out_h = h;
 }
 
-static void ensure_storage_buf(WGPUDevice dev, WGPUBuffer *buf, size_t *cap, size_t needed, const char *label) {
+static bool ensure_storage_buf(WGPUDevice dev, WGPUBuffer *buf, size_t *cap, size_t needed, const char *label) {
     if (needed < 256) needed = 256;
-    if (*buf && *cap >= needed) return;
+    if (*buf && *cap >= needed) return false;
     if (*buf) wgpuBufferRelease(*buf);
     size_t alloc = needed < 4096 ? 4096 : needed * 2;
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -377,6 +430,7 @@ static void ensure_storage_buf(WGPUDevice dev, WGPUBuffer *buf, size_t *cap, siz
     bd.size = alloc;
     *buf = wgpuDeviceCreateBuffer(dev, &bd);
     *cap = alloc;
+    return true;
 }
 
 uint64_t crucible_r3d_create(void) {
@@ -571,6 +625,9 @@ void crucible_r3d_destroy(uint64_t handle) {
         if (ctx->meshes[i].vbuf) wgpuBufferRelease(ctx->meshes[i].vbuf);
         if (ctx->meshes[i].ibuf) wgpuBufferRelease(ctx->meshes[i].ibuf);
     }
+    if (ctx->post_bg) wgpuBindGroupRelease(ctx->post_bg);
+    if (ctx->main_bg) wgpuBindGroupRelease(ctx->main_bg);
+    if (ctx->shadow_bg) wgpuBindGroupRelease(ctx->shadow_bg);
     if (ctx->readback_buf) wgpuBufferRelease(ctx->readback_buf);
     if (ctx->out_view) wgpuTextureViewRelease(ctx->out_view);
     if (ctx->out_tex) wgpuTextureRelease(ctx->out_tex);
@@ -589,7 +646,8 @@ void crucible_r3d_destroy(uint64_t handle) {
     if (ctx->linear_samp) wgpuSamplerRelease(ctx->linear_samp);
     if (ctx->shadow_samp) wgpuSamplerRelease(ctx->shadow_samp);
     if (ctx->post_pso) wgpuRenderPipelineRelease(ctx->post_pso);
-    if (ctx->particle_pso) wgpuRenderPipelineRelease(ctx->particle_pso);
+    if (ctx->particle_add_pso) wgpuRenderPipelineRelease(ctx->particle_add_pso);
+    if (ctx->particle_alpha_pso) wgpuRenderPipelineRelease(ctx->particle_alpha_pso);
     if (ctx->pbr_pso) wgpuRenderPipelineRelease(ctx->pbr_pso);
     if (ctx->sky_pso) wgpuRenderPipelineRelease(ctx->sky_pso);
     if (ctx->shadow_pso) wgpuRenderPipelineRelease(ctx->shadow_pso);
@@ -605,7 +663,19 @@ void crucible_r3d_destroy(uint64_t handle) {
     if (ctx->device) wgpuDeviceRelease(ctx->device);
     if (ctx->adapter) wgpuAdapterRelease(ctx->adapter);
     if (ctx->instance) wgpuInstanceRelease(ctx->instance);
+    if (ctx->part_tmp) free(ctx->part_tmp);
     free(ctx);
+}
+
+void crucible_r3d_clear_stl_meshes(uint64_t handle) {
+    R3dCtx *ctx = (R3dCtx *)(uintptr_t)handle;
+    if (!ctx) return;
+    if (ctx->device) wgpuDevicePoll(ctx->device, true, NULL);
+    for (int i = 8; i < R3D_MAX_MESHES; i++) {
+        if (ctx->meshes[i].vbuf) { wgpuBufferRelease(ctx->meshes[i].vbuf); ctx->meshes[i].vbuf = NULL; }
+        if (ctx->meshes[i].ibuf) { wgpuBufferRelease(ctx->meshes[i].ibuf); ctx->meshes[i].ibuf = NULL; }
+        ctx->meshes[i].idx_count = 0;
+    }
 }
 
 int32_t crucible_r3d_upload_mesh(uint64_t handle, uint32_t mesh_slot,
@@ -640,23 +710,30 @@ int32_t crucible_r3d_render(uint64_t handle,
                             const R3dInstance *instances, size_t inst_count,
                             const uint32_t *inst_mesh_slots, size_t slot_count,
                             const R3dParticle *particles, size_t part_count,
-                            uint8_t *out_bgra, size_t out_bgra_len) {
+                            uint8_t *out_rgba, size_t out_rgba_len) {
     R3dCtx *ctx = (R3dCtx *)(uintptr_t)handle;
-    if (!ctx || !cfg || !out_bgra || cfg->out_width == 0 || cfg->out_height == 0) return -1;
-    if ((size_t)cfg->out_width * (size_t)cfg->out_height * 4u > out_bgra_len) return -2;
+    if (!ctx || !cfg || !out_rgba || cfg->out_width == 0 || cfg->out_height == 0) return -1;
+    if (inst_count > 0 && (!instances || !inst_mesh_slots)) return -1;
+    if (part_count > 0 && !particles) return -1;
+
+    uint32_t out_w = cfg->out_width > 4096u ? 4096u : cfg->out_width;
+    uint32_t out_h = cfg->out_height > 4096u ? 4096u : cfg->out_height;
+    if ((size_t)out_w * (size_t)out_h * 4u > out_rgba_len) return -2;
     if (inst_count > slot_count) inst_count = slot_count;
 
     float rscale = cfg->render_scale;
     if (rscale < 0.5f) rscale = 0.5f;
     if (rscale > 2.0f) rscale = 2.0f;
-    uint32_t int_w = (uint32_t)(cfg->out_width * rscale + 0.5f);
-    uint32_t int_h = (uint32_t)(cfg->out_height * rscale + 0.5f);
+    uint32_t int_w = (uint32_t)(out_w * rscale + 0.5f);
+    uint32_t int_h = (uint32_t)(out_h * rscale + 0.5f);
+    if (int_w > 4096u) int_w = 4096u;
+    if (int_h > 4096u) int_h = 4096u;
     uint32_t msaa = (cfg->msaa_samples >= 4) ? 4u : 1u;
 
     // Live zero-restart target management!
     ensure_shadow_target(ctx, cfg->shadow_res);
     ensure_hdr_targets(ctx, int_w, int_h, msaa);
-    ensure_out_target(ctx, cfg->out_width, cfg->out_height);
+    ensure_out_target(ctx, out_w, out_h);
 
     // Upload frame uniform
     FrameUniformGpu fu;
@@ -665,6 +742,8 @@ int32_t crucible_r3d_render(uint64_t handle,
     memcpy(fu.light_view_proj, cfg->light_view_proj, sizeof(fu.light_view_proj));
     memcpy(fu.cam_pos, cfg->cam_pos, sizeof(fu.cam_pos));
     memcpy(fu.sun_dir, cfg->sun_dir, sizeof(fu.sun_dir));
+    memcpy(fu.cam_right, cfg->cam_right, sizeof(fu.cam_right));
+    memcpy(fu.cam_up, cfg->cam_up, sizeof(fu.cam_up));
     fu.params0[0] = rscale;
     fu.params0[1] = cfg->pcf_softness;
     fu.params0[2] = cfg->exposure;
@@ -675,8 +754,8 @@ int32_t crucible_r3d_render(uint64_t handle,
     fu.params1[3] = cfg->overlay_blend;
     fu.params2[0] = cfg->sim_time_s;
     fu.params2[1] = (float)ctx->cur_shadow_res;
-    fu.params2[2] = (float)cfg->out_width;
-    fu.params2[3] = (float)cfg->out_height;
+    fu.params2[2] = (float)out_w;
+    fu.params2[3] = (float)out_h;
     wgpuQueueWriteBuffer(ctx->queue, ctx->frame_ubuf, 0, &fu, sizeof(fu));
 
     PostUniformGpu pu;
@@ -686,59 +765,110 @@ int32_t crucible_r3d_render(uint64_t handle,
     pu.inv_h = 1.0f / (float)ctx->cur_int_h;
     wgpuQueueWriteBuffer(ctx->queue, ctx->post_ubuf, 0, &pu, sizeof(pu));
 
-    // Upload instances & particles
+    // Upload instances
     size_t inst_bytes = (inst_count > 0 ? inst_count : 1) * sizeof(R3dInstance);
-    ensure_storage_buf(ctx->device, &ctx->inst_buf, &ctx->inst_cap, inst_bytes, "crucible_inst_buf");
-    if (inst_count > 0 && instances) {
+    bool re_inst = ensure_storage_buf(ctx->device, &ctx->inst_buf, &ctx->inst_cap, inst_bytes, "crucible_inst_buf");
+    if (inst_count > 0) {
         wgpuQueueWriteBuffer(ctx->queue, ctx->inst_buf, 0, instances, inst_count * sizeof(R3dInstance));
     }
 
+    // Partition particles into alpha bucket (smoke/airflow, sorted back-to-front) & additive HDR bucket (fire/spark/shockwave)
+    size_t alpha_count = 0;
+    size_t add_count = 0;
     size_t part_bytes = (part_count > 0 ? part_count : 1) * sizeof(R3dParticle);
-    ensure_storage_buf(ctx->device, &ctx->part_buf, &ctx->part_cap, part_bytes, "crucible_part_buf");
-    if (part_count > 0 && particles) {
-        wgpuQueueWriteBuffer(ctx->queue, ctx->part_buf, 0, particles, part_count * sizeof(R3dParticle));
+    bool re_part = ensure_storage_buf(ctx->device, &ctx->part_buf, &ctx->part_cap, part_bytes, "crucible_part_buf");
+    if (part_count > 0) {
+        if (ctx->part_tmp_cap < part_count) {
+            size_t new_cap = part_count < 256 ? 256 : part_count * 2;
+            R3dParticle *nb = (R3dParticle *)realloc(ctx->part_tmp, new_cap * sizeof(R3dParticle));
+            if (nb) { ctx->part_tmp = nb; ctx->part_tmp_cap = new_cap; }
+        }
+        if (ctx->part_tmp && ctx->part_tmp_cap >= part_count) {
+            for (size_t i = 0; i < part_count; i++) {
+                int k = (int)(particles[i].kind_f32 + 0.5f);
+                if (k == 1 || k == 4) {
+                    ctx->part_tmp[alpha_count++] = particles[i];
+                }
+            }
+            // Insertion sort alpha particles back-to-front by squared distance to camera
+            float cx = cfg->cam_pos[0], cy = cfg->cam_pos[1], cz = cfg->cam_pos[2];
+            for (size_t i = 1; i < alpha_count; i++) {
+                R3dParticle key = ctx->part_tmp[i];
+                float dx = key.px - cx, dy = key.py - cy, dz = key.pz - cz;
+                float kd = dx * dx + dy * dy + dz * dz;
+                size_t j = i;
+                while (j > 0) {
+                    R3dParticle prev = ctx->part_tmp[j - 1];
+                    float px = prev.px - cx, py = prev.py - cy, pz = prev.pz - cz;
+                    float pd = px * px + py * py + pz * pz;
+                    if (pd >= kd) break;
+                    ctx->part_tmp[j] = prev;
+                    j--;
+                }
+                ctx->part_tmp[j] = key;
+            }
+            for (size_t i = 0; i < part_count; i++) {
+                int k = (int)(particles[i].kind_f32 + 0.5f);
+                if (k != 1 && k != 4) {
+                    ctx->part_tmp[alpha_count + add_count++] = particles[i];
+                }
+            }
+            wgpuQueueWriteBuffer(ctx->queue, ctx->part_buf, 0, ctx->part_tmp, part_count * sizeof(R3dParticle));
+        } else {
+            wgpuQueueWriteBuffer(ctx->queue, ctx->part_buf, 0, particles, part_count * sizeof(R3dParticle));
+            alpha_count = 0;
+            add_count = part_count;
+        }
     }
 
-    // Create bind groups for this frame
-    WGPUBindGroupEntry s_ent[2];
-    s_ent[0] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
-    s_ent[1] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
-    s_ent[0].binding = 0; s_ent[0].buffer = ctx->frame_ubuf; s_ent[0].size = sizeof(FrameUniformGpu);
-    s_ent[1].binding = 1; s_ent[1].buffer = ctx->inst_buf;   s_ent[1].size = ctx->inst_cap;
-    WGPUBindGroupDescriptor s_bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    s_bgd.layout = ctx->shadow_bgl; s_bgd.entryCount = 2; s_bgd.entries = s_ent;
-    WGPUBindGroup shadow_bg = wgpuDeviceCreateBindGroup(ctx->device, &s_bgd);
+    // Rebuild cached bind groups only when targets or storage buffers changed
+    if (ctx->bg_dirty || re_inst || re_part || !ctx->shadow_bg || !ctx->main_bg || !ctx->post_bg) {
+        if (ctx->shadow_bg) { wgpuBindGroupRelease(ctx->shadow_bg); ctx->shadow_bg = NULL; }
+        if (ctx->main_bg) { wgpuBindGroupRelease(ctx->main_bg); ctx->main_bg = NULL; }
+        if (ctx->post_bg) { wgpuBindGroupRelease(ctx->post_bg); ctx->post_bg = NULL; }
 
-    WGPUBindGroupEntry m_ent[5];
-    for (int i = 0; i < 5; i++) { m_ent[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT; }
-    m_ent[0].binding = 0; m_ent[0].buffer = ctx->frame_ubuf; m_ent[0].size = sizeof(FrameUniformGpu);
-    m_ent[1].binding = 1; m_ent[1].buffer = ctx->inst_buf;   m_ent[1].size = ctx->inst_cap;
-    m_ent[2].binding = 2; m_ent[2].textureView = ctx->shadow_view;
-    m_ent[3].binding = 3; m_ent[3].sampler = ctx->shadow_samp;
-    m_ent[4].binding = 4; m_ent[4].buffer = ctx->part_buf;   m_ent[4].size = ctx->part_cap;
+        WGPUBindGroupEntry s_ent[2];
+        s_ent[0] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+        s_ent[1] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+        s_ent[0].binding = 0; s_ent[0].buffer = ctx->frame_ubuf; s_ent[0].size = sizeof(FrameUniformGpu);
+        s_ent[1].binding = 1; s_ent[1].buffer = ctx->inst_buf;   s_ent[1].size = ctx->inst_cap;
+        WGPUBindGroupDescriptor s_bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        s_bgd.layout = ctx->shadow_bgl; s_bgd.entryCount = 2; s_bgd.entries = s_ent;
+        ctx->shadow_bg = wgpuDeviceCreateBindGroup(ctx->device, &s_bgd);
 
-    WGPUBindGroupDescriptor m_bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    m_bgd.layout = ctx->main_bgl;
-    m_bgd.entryCount = 5;
-    m_bgd.entries = m_ent;
-    WGPUBindGroup main_bg = wgpuDeviceCreateBindGroup(ctx->device, &m_bgd);
+        WGPUBindGroupEntry m_ent[5];
+        for (int i = 0; i < 5; i++) { m_ent[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT; }
+        m_ent[0].binding = 0; m_ent[0].buffer = ctx->frame_ubuf; m_ent[0].size = sizeof(FrameUniformGpu);
+        m_ent[1].binding = 1; m_ent[1].buffer = ctx->inst_buf;   m_ent[1].size = ctx->inst_cap;
+        m_ent[2].binding = 2; m_ent[2].textureView = ctx->shadow_view;
+        m_ent[3].binding = 3; m_ent[3].sampler = ctx->shadow_samp;
+        m_ent[4].binding = 4; m_ent[4].buffer = ctx->part_buf;   m_ent[4].size = ctx->part_cap;
 
-    WGPUBindGroupEntry p_ent[3];
-    for (int i = 0; i < 3; i++) { p_ent[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT; }
-    p_ent[0].binding = 0; p_ent[0].buffer = ctx->post_ubuf; p_ent[0].size = sizeof(PostUniformGpu);
-    p_ent[1].binding = 1; p_ent[1].textureView = ctx->hdr_resolve_view;
-    p_ent[2].binding = 2; p_ent[2].sampler = ctx->linear_samp;
+        WGPUBindGroupDescriptor m_bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        m_bgd.layout = ctx->main_bgl;
+        m_bgd.entryCount = 5;
+        m_bgd.entries = m_ent;
+        ctx->main_bg = wgpuDeviceCreateBindGroup(ctx->device, &m_bgd);
 
-    WGPUBindGroupDescriptor p_bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    p_bgd.layout = ctx->post_bgl;
-    p_bgd.entryCount = 3;
-    p_bgd.entries = p_ent;
-    WGPUBindGroup post_bg = wgpuDeviceCreateBindGroup(ctx->device, &p_bgd);
+        WGPUBindGroupEntry p_ent[3];
+        for (int i = 0; i < 3; i++) { p_ent[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT; }
+        p_ent[0].binding = 0; p_ent[0].buffer = ctx->post_ubuf; p_ent[0].size = sizeof(PostUniformGpu);
+        p_ent[1].binding = 1; p_ent[1].textureView = ctx->hdr_resolve_view;
+        p_ent[2].binding = 2; p_ent[2].sampler = ctx->linear_samp;
+
+        WGPUBindGroupDescriptor p_bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        p_bgd.layout = ctx->post_bgl;
+        p_bgd.entryCount = 3;
+        p_bgd.entries = p_ent;
+        ctx->post_bg = wgpuDeviceCreateBindGroup(ctx->device, &p_bgd);
+
+        ctx->bg_dirty = 0;
+    }
 
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx->device, &ced);
 
-    // PASS 1: Directional Shadow Map
+    // PASS 1: Directional Shadow Map (with consecutive mesh_slot VB/IB bind batching!)
     {
         WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
         dsa.view = ctx->shadow_view;
@@ -750,19 +880,23 @@ int32_t crucible_r3d_render(uint64_t handle,
         rpd.depthStencilAttachment = &dsa;
         WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
         wgpuRenderPassEncoderSetPipeline(rp, ctx->shadow_pso);
-        wgpuRenderPassEncoderSetBindGroup(rp, 0, shadow_bg, 0, NULL);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, ctx->shadow_bg, 0, NULL);
+        uint32_t last_ms = 0xFFFFFFFFu;
         for (size_t i = 0; i < inst_count; i++) {
             uint32_t ms = inst_mesh_slots[i];
             if (ms >= R3D_MAX_MESHES || !ctx->meshes[ms].vbuf || ctx->meshes[ms].idx_count == 0) continue;
-            wgpuRenderPassEncoderSetVertexBuffer(rp, 0, ctx->meshes[ms].vbuf, 0, WGPU_WHOLE_SIZE);
-            wgpuRenderPassEncoderSetIndexBuffer(rp, ctx->meshes[ms].ibuf, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+            if (ms != last_ms) {
+                wgpuRenderPassEncoderSetVertexBuffer(rp, 0, ctx->meshes[ms].vbuf, 0, WGPU_WHOLE_SIZE);
+                wgpuRenderPassEncoderSetIndexBuffer(rp, ctx->meshes[ms].ibuf, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+                last_ms = ms;
+            }
             wgpuRenderPassEncoderDrawIndexed(rp, ctx->meshes[ms].idx_count, 1, 0, 0, (uint32_t)i);
         }
         wgpuRenderPassEncoderEnd(rp);
         wgpuRenderPassEncoderRelease(rp);
     }
 
-    // PASS 2: Sky Dome + HD Procedural PBR Geometry + Emissive Particles
+    // PASS 2: Sky Dome + HD Procedural PBR Geometry + Split Alpha/Additive Sorted Particles
     {
         WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         if (ctx->cur_msaa > 1) {
@@ -773,7 +907,7 @@ int32_t crucible_r3d_render(uint64_t handle,
         }
         ca.loadOp = WGPULoadOp_Clear;
         ca.storeOp = WGPUStoreOp_Store;
-        ca.clearValue.r = 0.08; ca.clearValue.g = 0.12; ca.clearValue.b = 0.18; ca.clearValue.a = 1.0;
+        ca.clearValue.r = 0.06; ca.clearValue.g = 0.10; ca.clearValue.b = 0.16; ca.clearValue.a = 1.0;
 
         WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
         dsa.view = ctx->depth_view;
@@ -787,33 +921,42 @@ int32_t crucible_r3d_render(uint64_t handle,
         rpd.depthStencilAttachment = &dsa;
         WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
 
-        wgpuRenderPassEncoderSetBindGroup(rp, 0, main_bg, 0, NULL);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, ctx->main_bg, 0, NULL);
 
         // Sky dome
         wgpuRenderPassEncoderSetPipeline(rp, ctx->sky_pso);
         wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
 
-        // 3D PBR meshes
+        // 3D PBR meshes (with VB/IB bind batching!)
         wgpuRenderPassEncoderSetPipeline(rp, ctx->pbr_pso);
+        uint32_t last_ms = 0xFFFFFFFFu;
         for (size_t i = 0; i < inst_count; i++) {
             uint32_t ms = inst_mesh_slots[i];
             if (ms >= R3D_MAX_MESHES || !ctx->meshes[ms].vbuf || ctx->meshes[ms].idx_count == 0) continue;
-            wgpuRenderPassEncoderSetVertexBuffer(rp, 0, ctx->meshes[ms].vbuf, 0, WGPU_WHOLE_SIZE);
-            wgpuRenderPassEncoderSetIndexBuffer(rp, ctx->meshes[ms].ibuf, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+            if (ms != last_ms) {
+                wgpuRenderPassEncoderSetVertexBuffer(rp, 0, ctx->meshes[ms].vbuf, 0, WGPU_WHOLE_SIZE);
+                wgpuRenderPassEncoderSetIndexBuffer(rp, ctx->meshes[ms].ibuf, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+                last_ms = ms;
+            }
             wgpuRenderPassEncoderDrawIndexed(rp, ctx->meshes[ms].idx_count, 1, 0, 0, (uint32_t)i);
         }
 
-        // Particles
-        if (part_count > 0) {
-            wgpuRenderPassEncoderSetPipeline(rp, ctx->particle_pso);
-            wgpuRenderPassEncoderDraw(rp, 6, (uint32_t)part_count, 0, 0);
+        // Alpha-blended particles (back-to-front sorted smoke & airflow)
+        if (alpha_count > 0) {
+            wgpuRenderPassEncoderSetPipeline(rp, ctx->particle_alpha_pso);
+            wgpuRenderPassEncoderDraw(rp, 6, (uint32_t)alpha_count, 0, 0);
+        }
+        // Additive HDR particles (fireballs, sparks, Mach shockwaves)
+        if (add_count > 0) {
+            wgpuRenderPassEncoderSetPipeline(rp, ctx->particle_add_pso);
+            wgpuRenderPassEncoderDraw(rp, 6, (uint32_t)add_count, 0, (uint32_t)alpha_count);
         }
 
         wgpuRenderPassEncoderEnd(rp);
         wgpuRenderPassEncoderRelease(rp);
     }
 
-    // PASS 3: HDR Bloom + ACES Tone-Map -> BGRA8 Output
+    // PASS 3: 16-tap 3-ring Gaussian Bloom + ACES Tone-Map -> RGBA8 Output
     {
         WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         ca.view = ctx->out_view;
@@ -824,46 +967,43 @@ int32_t crucible_r3d_render(uint64_t handle,
         rpd.colorAttachments = &ca;
         WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
         wgpuRenderPassEncoderSetPipeline(rp, ctx->post_pso);
-        wgpuRenderPassEncoderSetBindGroup(rp, 0, post_bg, 0, NULL);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, ctx->post_bg, 0, NULL);
         wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
         wgpuRenderPassEncoderEnd(rp);
         wgpuRenderPassEncoderRelease(rp);
     }
 
-    // Copy BGRA8 output texture -> readback buffer
-    uint32_t bpr = ((cfg->out_width * 4u) + 255u) & ~255u;
+    // Copy RGBA8 output texture -> readback buffer
+    uint32_t bpr = ((out_w * 4u) + 255u) & ~255u;
     WGPUTexelCopyTextureInfo src_tex = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     src_tex.texture = ctx->out_tex;
     WGPUTexelCopyBufferInfo dst_buf = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
     dst_buf.buffer = ctx->readback_buf;
     dst_buf.layout.bytesPerRow = bpr;
-    dst_buf.layout.rowsPerImage = cfg->out_height;
-    WGPUExtent3D copy_sz = { cfg->out_width, cfg->out_height, 1 };
+    dst_buf.layout.rowsPerImage = out_h;
+    WGPUExtent3D copy_sz = { out_w, out_h, 1 };
     wgpuCommandEncoderCopyTextureToBuffer(enc, &src_tex, &dst_buf, &copy_sz);
 
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuQueueSubmit(ctx->queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
     wgpuCommandEncoderRelease(enc);
-    wgpuBindGroupRelease(shadow_bg);
-    wgpuBindGroupRelease(main_bg);
-    wgpuBindGroupRelease(post_bg);
 
-    // Map readback buffer synchronously and unpack tight BGRA rows
+    // Map readback buffer synchronously and unpack tight RGBA rows
     MapWait mw = {0};
     WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     mcb.mode = WGPUCallbackMode_AllowSpontaneous;
     mcb.callback = on_map;
     mcb.userdata1 = &mw;
-    wgpuBufferMapAsync(ctx->readback_buf, WGPUMapMode_Read, 0, (size_t)bpr * (size_t)cfg->out_height, mcb);
+    wgpuBufferMapAsync(ctx->readback_buf, WGPUMapMode_Read, 0, (size_t)bpr * (size_t)out_h, mcb);
     wgpuDevicePoll(ctx->device, true, NULL);
     if (!mw.done || mw.st != WGPUMapAsyncStatus_Success) return -3;
 
-    const uint8_t *mapped = (const uint8_t *)wgpuBufferGetConstMappedRange(ctx->readback_buf, 0, (size_t)bpr * (size_t)cfg->out_height);
+    const uint8_t *mapped = (const uint8_t *)wgpuBufferGetConstMappedRange(ctx->readback_buf, 0, (size_t)bpr * (size_t)out_h);
     if (mapped) {
-        size_t row_bytes = (size_t)cfg->out_width * 4u;
-        for (uint32_t y = 0; y < cfg->out_height; y++) {
-            memcpy(out_bgra + (size_t)y * row_bytes, mapped + (size_t)y * (size_t)bpr, row_bytes);
+        size_t row_bytes = (size_t)out_w * 4u;
+        for (uint32_t y = 0; y < out_h; y++) {
+            memcpy(out_rgba + (size_t)y * row_bytes, mapped + (size_t)y * (size_t)bpr, row_bytes);
         }
     }
     wgpuBufferUnmap(ctx->readback_buf);
@@ -874,6 +1014,7 @@ int32_t crucible_r3d_render(uint64_t handle,
 
 uint64_t crucible_r3d_create(void) { return 0; }
 void crucible_r3d_destroy(uint64_t handle) { (void)handle; }
+void crucible_r3d_clear_stl_meshes(uint64_t handle) { (void)handle; }
 int32_t crucible_r3d_upload_mesh(uint64_t handle, uint32_t mesh_slot,
                                  const R3dVertex *verts, size_t vert_count,
                                  const uint32_t *indices, size_t idx_count) {
@@ -884,9 +1025,9 @@ int32_t crucible_r3d_render(uint64_t handle, const R3dFrameConfig *cfg,
                             const R3dInstance *instances, size_t inst_count,
                             const uint32_t *inst_mesh_slots, size_t slot_count,
                             const R3dParticle *particles, size_t part_count,
-                            uint8_t *out_bgra, size_t out_bgra_len) {
+                            uint8_t *out_rgba, size_t out_rgba_len) {
     (void)handle; (void)cfg; (void)instances; (void)inst_count; (void)inst_mesh_slots; (void)slot_count;
-    (void)particles; (void)part_count; (void)out_bgra; (void)out_bgra_len;
+    (void)particles; (void)part_count; (void)out_rgba; (void)out_rgba_len;
     return -1;
 }
 

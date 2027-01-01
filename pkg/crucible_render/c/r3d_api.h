@@ -32,6 +32,8 @@ typedef struct R3dFrameConfig {
     float light_view_proj[16];
     float cam_pos[4];         // xyz, fov_rad
     float sun_dir[4];         // xyz (unit toward sun), intensity
+    float cam_right[4];       // xyz camera basis right
+    float cam_up[4];          // xyz camera basis up
     uint32_t out_width;
     uint32_t out_height;
     float render_scale;       // 0.5 .. 2.0
@@ -50,6 +52,7 @@ typedef struct R3dFrameConfig {
 
 uint64_t crucible_r3d_create(void);
 void     crucible_r3d_destroy(uint64_t handle);
+void     crucible_r3d_clear_stl_meshes(uint64_t handle);
 int32_t  crucible_r3d_upload_mesh(uint64_t handle, uint32_t mesh_slot,
                                   const R3dVertex *verts, size_t vert_count,
                                   const uint32_t *indices, size_t idx_count);
@@ -58,6 +61,6 @@ int32_t  crucible_r3d_render(uint64_t handle,
                              const R3dInstance *instances, size_t inst_count,
                              const uint32_t *inst_mesh_slots, size_t slot_count,
                              const R3dParticle *particles, size_t part_count,
-                             uint8_t *out_bgra, size_t out_bgra_len);
+                             uint8_t *out_rgba, size_t out_rgba_len);
 
 #endif

@@ -1,0 +1,138 @@
+/// In-app STL Importer & Watertight Procedural CAD Library Modal Dialog.
+namespace crucible
+
+pub const STL_UNIT_MM: u8 = 0u8
+pub const STL_UNIT_CM: u8 = 1u8
+pub const STL_UNIT_IN: u8 = 2u8
+pub const STL_UNIT_M: u8 = 3u8
+
+pub fn stl_unit_scale(unit: u8) -> f64 {
+    if unit == STL_UNIT_MM { 0.001 }
+    else if unit == STL_UNIT_CM { 0.01 }
+    else if unit == STL_UNIT_IN { 0.0254 }
+    else { 1.0 }
+}
+
+pub fn stl_unit_label(unit: u8) -> str {
+    if unit == STL_UNIT_MM { "mm (0.001)" }
+    else if unit == STL_UNIT_CM { "cm (0.01)" }
+    else if unit == STL_UNIT_IN { "in (0.0254)" }
+    else { "m (1.0)" }
+}
+
+pub fn draw_stl_dialog(app: CrucibleApp, mut v: ui.View<Msg>) {
+    if !app.show_stl_dialog { return }
+    let mat_name = match app.session.reg.get_by_id(app.session.selected_material_id) {
+        .Some(m) => m.name
+        .None => "Structural Steel S355"
+    }
+    let backdrop_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(4u8, 8u8, 16u8, 0.72)))
+    let modal_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(15u8, 22u8, 34u8, 0.99))
+        border_w: 1.5
+        border: .Some(ui.Color.srgb(64u8, 90u8, 128u8, 0.95))
+        radius: 12.0
+        pad: ui.Insets.all(18.0)
+    })
+    let title_st = v.style(ui.Style.plain().with_font(ui.Font.sized(16.0, ui.FACE_BOLD)).with_color(ui.Color.srgb(238u8, 246u8, 255u8, 1.0)))
+    let desc_st = v.style(ui.Style.plain().with_font(ui.Font.sized(11.5, ui.FACE_REGULAR)).with_color(ui.Color.srgb(176u8, 194u8, 218u8, 1.0)))
+
+    v.stack("stl_overlay", ui.Box { w: .Fill, h: .Fill, style: backdrop_st }) { mut v =>
+        v.col("stl_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("stl_card", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 11.0, style: modal_st }) { mut v =>
+                v.row("stl_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("stl_ht", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("stl_title", "Import STL / CAD Library", title_st)
+                        crucible_badge(mut v, "stl_bdg", "0 KB DISK", 0u8)
+                    }
+                    crucible_btn(mut v, "stl_x", "✕", false, false, false, true, Msg.CloseStlDialog)
+                }
+
+                v.text("stl_desc", "Load any binary or ASCII .stl mesh from disk with exact inertia and 3D voxel cell grid. Assigned material: ${mat_name}", desc_st)
+
+                let fspec = ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: 34.0 }
+                    font: .Some(ui.Font.sized(12.0, ui.FACE_MONO))
+                    style: v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(10u8, 15u8, 24u8, 1.0))
+                        color: .Some(ui.Color.srgb(232u8, 242u8, 252u8, 1.0))
+                        border_w: 1.0
+                        border: .Some(ui.Color.srgb(56u8, 82u8, 118u8, 0.95))
+                        radius: 6.0
+                        pad: ui.Insets.xy(10.0, 6.0)
+                    })
+                }
+                v.field("stl_path_input", "Path to .stl file", app.stl_path_input, fspec, |move next| Msg.SetStlPath { path: move next })
+
+                // Unit scale selector
+                v.row("stl_units", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let ulbl_st = v.style(ui.Style.plain().with_font(ui.Font.sized(11.5, ui.FACE_MEDIUM)).with_color(ui.Color.srgb(186u8, 202u8, 224u8, 1.0)))
+                    v.text("ulbl", "Units:", ulbl_st)
+                    for u in 0..4u8 {
+                        crucible_btn(mut v, "u_${u}", stl_unit_label(u), app.stl_unit == u, false, false, true, Msg.SetStlUnit { unit: u })
+                    }
+                }
+
+                if app.stl_error != "" {
+                    let err_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(72u8, 18u8, 28u8, 1.0))
+                        border_w: 1.0
+                        border: .Some(ui.Color.srgb(220u8, 68u8, 92u8, 0.8))
+                        color: .Some(ui.Color.srgb(255u8, 190u8, 198u8, 1.0))
+                        radius: 6.0
+                        pad: ui.Insets.xy(10.0, 6.0)
+                        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                    })
+                    v.text("stl_err", app.stl_error, err_st)
+                }
+
+                v.row("stl_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    crucible_btn(mut v, "btn_stl_cancel", "Cancel", false, false, false, false, Msg.CloseStlDialog)
+                    crucible_btn(mut v, "btn_stl_load", "Load STL from Disk", true, false, false, false, Msg.RequestStlDiskLoad)
+                }
+
+                crucible_divider(mut v, "stl_div")
+
+                let lib_hdr = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.srgb(220u8, 234u8, 250u8, 1.0)))
+                v.text("stl_lib_hdr", "Instant Watertight Procedural CAD Parts (4×2 Library)", lib_hdr)
+
+                v.row("cad_row_1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    crucible_btn(mut v, "cad_0", "I-Beam", false, false, true, true, Msg.SpawnProceduralStl { kind: 0u8 })
+                    crucible_btn(mut v, "cad_1", "Spur Gear", false, false, true, true, Msg.SpawnProceduralStl { kind: 1u8 })
+                    crucible_btn(mut v, "cad_2", "L-Bracket", false, false, true, true, Msg.SpawnProceduralStl { kind: 2u8 })
+                    crucible_btn(mut v, "cad_3", "Heatsink", false, false, true, true, Msg.SpawnProceduralStl { kind: 3u8 })
+                }
+                v.row("cad_row_2", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    crucible_btn(mut v, "cad_4", "Quad X-Frame", false, false, true, true, Msg.SpawnProceduralStl { kind: 4u8 })
+                    crucible_btn(mut v, "cad_5", "Arch Voussoir", false, false, true, true, Msg.SpawnProceduralStl { kind: 5u8 })
+                    crucible_btn(mut v, "cad_6", "Flanged Wheel", false, false, true, true, Msg.SpawnProceduralStl { kind: 6u8 })
+                    crucible_btn(mut v, "cad_7", "Gusset Plate", false, false, true, true, Msg.SpawnProceduralStl { kind: 7u8 })
+                }
+            }
+        }
+    }
+}
+
+pub fn spawn_procedural_stl_part(mut session: crucible_modes.CrucibleSession, kind: u8) -> Result<u32, str> {
+    let (label, bytes) = if kind == 0u8 {
+        ("ibeam_stl", crucible_stl.make_ibeam_stl_bytes(1.6, 0.34, 0.22, 0.032, 0.022))
+    } else if kind == 1u8 {
+        ("spur_gear_stl", crucible_stl.make_spur_gear_stl_bytes(0.42, 0.14, 12u32))
+    } else if kind == 2u8 {
+        ("lbracket_stl", crucible_stl.make_lbracket_stl_bytes(0.55, 0.55, 0.35, 0.06))
+    } else if kind == 3u8 {
+        ("heatsink_stl", crucible_stl.make_heatsink_stl_bytes(0.68, 0.42, 0.24, 6u32))
+    } else if kind == 4u8 {
+        ("quad_frame_stl", crucible_stl.make_quad_frame_stl_bytes(0.62, 0.024))
+    } else if kind == 5u8 {
+        ("arch_voussoir_stl", crucible_stl.make_arch_voussoir_stl_bytes(0.52, 0.36, 0.48, 0.36))
+    } else if kind == 6u8 {
+        ("flanged_wheel_stl", crucible_stl.make_flanged_wheel_stl_bytes(0.36, 0.16))
+    } else {
+        ("gusset_plate_stl", crucible_stl.make_gusset_plate_stl_bytes(0.45, 0.45, 0.04))
+    }
+    let y = 1.8 + (session.physics.bodies.len() % 4).to_f64() * 0.45
+    let x = ((session.physics.bodies.len() % 5).to_f64() - 2.0) * 0.45
+    session.import_stl_bytes(label, bytes.view_of(), session.selected_material_id, math.DVec3.new(x, y, 0.6), 1.0)
+}

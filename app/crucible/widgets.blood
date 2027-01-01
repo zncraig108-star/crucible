@@ -1,0 +1,310 @@
+/// Cohesive cyan-accent UI component library for Crucible v0.2.0.
+/// Replaces `ui.kit`'s hardcoded crimson accent so `#dc2626` is reserved strictly
+/// for destructive / armed ordnance controls.
+namespace crucible
+
+priv const CYAN_SOLID: ui.Color = ui.Color.srgb(29u8, 161u8, 232u8, 1.0)
+priv const CYAN_BRIGHT: ui.Color = ui.Color.srgb(56u8, 189u8, 248u8, 1.0)
+priv const CYAN_GLOW: ui.Color = ui.Color.srgb(125u8, 211u8, 252u8, 1.0)
+priv const DANGER_SOLID: ui.Color = ui.Color.srgb(198u8, 38u8, 62u8, 1.0)
+priv const DANGER_HOVER: ui.Color = ui.Color.srgb(220u8, 52u8, 76u8, 1.0)
+priv const SLATE_BG: ui.Color = ui.Color.srgb(17u8, 24u8, 37u8, 1.0)
+priv const SLATE_BTN: ui.Color = ui.Color.srgb(26u8, 36u8, 52u8, 1.0)
+priv const SLATE_BTN_HOVER: ui.Color = ui.Color.srgb(38u8, 52u8, 74u8, 1.0)
+priv const SLATE_BORDER: ui.Color = ui.Color.srgb(50u8, 68u8, 94u8, 0.8)
+priv const TEXT_PRIMARY: ui.Color = ui.Color.srgb(236u8, 244u8, 252u8, 1.0)
+priv const TEXT_SECONDARY: ui.Color = ui.Color.srgb(176u8, 194u8, 218u8, 1.0)
+priv const TEXT_MUTED: ui.Color = ui.Color.srgb(138u8, 158u8, 184u8, 1.0)
+
+pub fn crucible_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    danger: bool,
+    fill: bool,
+    sm: bool,
+    move msg: Msg,
+) {
+    let bg = if danger {
+        DANGER_SOLID
+    } else if active {
+        ui.Color.srgb(22u8, 128u8, 196u8, 1.0)
+    } else {
+        SLATE_BTN
+    }
+    let hbg = if danger {
+        DANGER_HOVER
+    } else if active {
+        CYAN_SOLID
+    } else {
+        SLATE_BTN_HOVER
+    }
+    let border = if danger {
+        ui.Color.srgb(248u8, 113u8, 133u8, 0.65)
+    } else if active {
+        ui.Color.srgb(96u8, 204u8, 252u8, 0.85)
+    } else {
+        SLATE_BORDER
+    }
+    let pad = if sm { ui.Insets.xy(8.0, 4.0) } else { ui.Insets.xy(11.0, 6.0) }
+    let fsize: f32 = if sm { 11.0 } else { 12.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hbg)
+        border_w: 1.0
+        border: .Some(border)
+        color: .Some(TEXT_PRIMARY)
+        radius: 6.0
+        pad
+        font: ui.Font.sized(fsize, if active || danger { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    })
+    if fill {
+        let h_pt: f32 = if sm { 26.0 } else { 32.0 }
+        v.button_box(key, label, .Fill, .Fixed { pt: h_pt }, st, move msg)
+    } else {
+        v.button_styled(key, label, st, move msg)
+    }
+}
+
+/// Draggable cyan slider with **visible label + tabular-mono readout above the track**.
+pub fn crucible_slider(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    val_text: str,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    step_v: f32,
+    width: f32,
+    on_change: |f32| -> Msg,
+) {
+    let spec = ui.kit.SliderSpec { min: min_v, max: max_v, step: step_v, width, disabled: false }
+    let ratio = ui.kit.slider_ratio(value, spec)
+    let w = std.f32.max(80.0, width)
+    let thumb_sz: f32 = 14.0
+    let track_h: f32 = 5.0
+    let hit_h: f32 = 20.0
+    let span = std.f32.max(1.0, w - thumb_sz)
+    let fill_w = std.f32.max(track_h, ratio * w)
+    let thumb_x = ratio * span
+
+    let lbl_st = v.style(ui.Style.plain().with_font(ui.Font.sized(11.0, ui.FACE_MEDIUM)).with_color(TEXT_SECONDARY))
+    let val_st = v.style(ui.Style.plain().with_font(ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)).with_color(CYAN_GLOW))
+    let rail_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(34u8, 46u8, 66u8, 1.0)), corners: .Capsule })
+    let fill_st = v.style(ui.Style { bg: .Some(CYAN_BRIGHT), corners: .Capsule })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(244u8, 250u8, 255u8, 1.0))
+        border_w: 1.5
+        border: .Some(CYAN_SOLID)
+        corners: .Capsule
+    })
+    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("lbl", label, lbl_st)
+            v.text("val", val_text, val_st)
+        }
+        v.stack("trk", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: hit_h } }) { mut v =>
+            v.col("rail_pos", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                v.row("rail", ui.Box { w: .Fill, h: .Fixed { pt: track_h }, style: rail_st }) { mut _ => }
+            }
+            v.col("fill_pos", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                v.row("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fixed { pt: track_h }, style: fill_st }) { mut _ => }
+            }
+            v.row("thumb_pos", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: thumb_x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("thumb", ui.Box { w: .Fixed { pt: thumb_sz }, h: .Fixed { pt: thumb_sz }, style: thumb_st }) { mut _ => }
+            }
+            let inc_v = ui.kit.slider_snap(value + (if step_v > 0.0 { step_v } else { (max_v - min_v) * 0.01 }), spec)
+            v.button_box("hit", "", .Fill, .Fill, hit_st, on_change(inc_v))
+            v.describe_label(label)
+            v.describe_range(value, min_v, max_v, true, true)
+            v.on_drag { ev: ui.DragEvent =>
+                if ev.kind is .Cancel {
+                    Option<Msg>.None
+                } else {
+                    let eff_w = if std.f32.is_finite(ev.rect.w) && ev.rect.w > thumb_sz { ev.rect.w } else { w }
+                    let eff_span = std.f32.max(1.0, eff_w - thumb_sz)
+                    let r = (ev.x - ev.rect.x - thumb_sz * 0.5) / eff_span
+                    let next = ui.kit.slider_from_ratio(r, spec)
+                    if next == value { .None } else { .Some(on_change(next)) }
+                }
+            }
+        }
+    }
+}
+
+/// Crisp single-row cyan toggle switch (turns danger red only when `danger && checked`).
+pub fn crucible_switch(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    danger: bool,
+    move msg: Msg,
+) {
+    let track_w: f32 = 38.0
+    let track_h: f32 = 20.0
+    let knob_sz: f32 = 14.0
+    let pad_l: f32 = if checked { track_w - knob_sz - 3.0 } else { 3.0 }
+    let track_bg = if checked {
+        if danger { DANGER_SOLID } else { CYAN_SOLID }
+    } else {
+        ui.Color.srgb(42u8, 54u8, 74u8, 1.0)
+    }
+    let track_bd = if checked {
+        if danger { ui.Color.srgb(248u8, 113u8, 133u8, 0.7) } else { ui.Color.srgb(125u8, 211u8, 252u8, 0.75) }
+    } else {
+        ui.Color.srgb(66u8, 84u8, 112u8, 0.8)
+    }
+    let lbl_st = v.style(ui.Style.plain().with_font(ui.Font.sized(11.5, ui.FACE_MEDIUM)).with_color(if checked { TEXT_PRIMARY } else { TEXT_SECONDARY }))
+    let trk_st = v.style(ui.Style { bg: .Some(track_bg), border_w: 1.0, border: .Some(track_bd), corners: .Capsule })
+    let knb_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(246u8, 250u8, 255u8, 1.0)), corners: .Capsule })
+    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.04)), radius: 6.0 })
+
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }) { mut v =>
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.text("lbl", label, lbl_st)
+            v.row("trk", ui.Box { w: .Fixed { pt: track_w }, h: .Fixed { pt: track_h }, align: .Center, pad: ui.Insets { left: pad_l, top: 0.0, right: 0.0, bottom: 0.0 }, style: trk_st }) { mut v =>
+                v.row("knb", ui.Box { w: .Fixed { pt: knob_sz }, h: .Fixed { pt: knob_sz }, style: knb_st }) { mut _ => }
+            }
+        }
+        v.button_box("hit", "", .Fill, .Fill, hit_st, move msg)
+        v.describe_label(label)
+        v.describe_switch(checked)
+    }
+}
+
+/// Equal-width cyan underline tabs — zero clipping or truncation across the dock width.
+pub fn crucible_tabs(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    active: u64,
+    pick: |u64| -> Msg,
+) {
+    let rule_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(42u8, 58u8, 82u8, 0.9)))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.row("items", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            for i in 0..labels.len() {
+                let sel = i == active
+                let ink = if sel { CYAN_GLOW } else { TEXT_MUTED }
+                let bg = if sel { ui.Color.srgb(24u8, 56u8, 86u8, 0.45) } else { ui.Color.clear() }
+                let ind = if sel { CYAN_BRIGHT } else { ui.Color.clear() }
+                let st = v.style(ui.Style {
+                    bg: .Some(bg)
+                    hover_bg: .Some(ui.Color.srgb(30u8, 44u8, 66u8, 0.65))
+                    color: .Some(ink)
+                    radius: 4.0
+                    pad: ui.Insets.xy(4.0, 6.0)
+                    font: ui.Font.sized(11.5, if sel { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                })
+                let ind_st = v.style(ui.Style.plain().with_bg(ind).with_radius(1.0))
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                    v.button_box("tab", labels[i], .Fill, .Fixed { pt: 28.0 }, st, pick(i))
+                    v.row("ind", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: ind_st }) { mut _ => }
+                }
+            }
+        }
+        v.row("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }) { mut _ => }
+    }
+}
+
+/// Sleek horizontal cyan progress bar.
+pub fn crucible_progress(mut v: ui.View<Msg>, key: str, frac: f32, width: f32) {
+    let f = clamp_f32(frac, 0.0, 1.0)
+    let w = std.f32.max(40.0, width)
+    let fw = if f <= 0.005 { 0.0 } else { std.f32.max(4.0, w * f) }
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(30u8, 42u8, 60u8, 1.0)), corners: .Capsule })
+    let fg_st = v.style(ui.Style { bg: .Some(CYAN_BRIGHT), corners: .Capsule })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 6.0 }, style: bg_st }) { mut v =>
+        if fw > 0.0 {
+            v.row("fill", ui.Box { w: .Fixed { pt: fw }, h: .Fill, style: fg_st }) { mut _ => }
+        }
+    }
+}
+
+/// Threshold-colored utilization meter (cyan -> amber -> red).
+pub fn crucible_meter(mut v: ui.View<Msg>, key: str, frac: f32, warn: f32, crit: f32, width: f32) {
+    let f = clamp_f32(frac, 0.0, 1.0)
+    let w = std.f32.max(40.0, width)
+    let fw = if f <= 0.005 { 0.0 } else { std.f32.max(4.0, w * f) }
+    let col = if f >= crit {
+        ui.Color.srgb(248u8, 86u8, 72u8, 1.0)
+    } else if f >= warn {
+        ui.Color.srgb(245u8, 178u8, 48u8, 1.0)
+    } else {
+        CYAN_BRIGHT
+    }
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(28u8, 40u8, 56u8, 1.0)), corners: .Capsule })
+    let fg_st = v.style(ui.Style { bg: .Some(col), corners: .Capsule })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 6.0 }, style: bg_st }) { mut v =>
+        if fw > 0.0 {
+            v.row("fill", ui.Box { w: .Fixed { pt: fw }, h: .Fill, style: fg_st }) { mut _ => }
+        }
+    }
+}
+
+/// Compact pill badge (`tone`: 0=cyan, 1=emerald, 2=amber, 3=danger, 4=slate).
+pub fn crucible_badge(mut v: ui.View<Msg>, key: str, label: str, tone: u8) {
+    let (bg, bd, fg) = if tone == 1u8 {
+        (ui.Color.srgb(16u8, 76u8, 52u8, 0.9), ui.Color.srgb(52u8, 211u8, 153u8, 0.65), ui.Color.srgb(167u8, 243u8, 208u8, 1.0))
+    } else if tone == 2u8 {
+        (ui.Color.srgb(88u8, 58u8, 14u8, 0.9), ui.Color.srgb(251u8, 191u8, 36u8, 0.65), ui.Color.srgb(254u8, 240u8, 138u8, 1.0))
+    } else if tone == 3u8 {
+        (ui.Color.srgb(96u8, 22u8, 36u8, 0.95), ui.Color.srgb(248u8, 113u8, 133u8, 0.7), ui.Color.srgb(254u8, 202u8, 202u8, 1.0))
+    } else if tone == 4u8 {
+        (ui.Color.srgb(30u8, 40u8, 56u8, 0.9), ui.Color.srgb(74u8, 94u8, 122u8, 0.65), TEXT_SECONDARY)
+    } else {
+        (ui.Color.srgb(16u8, 62u8, 98u8, 0.9), ui.Color.srgb(56u8, 189u8, 248u8, 0.65), ui.Color.srgb(186u8, 230u8, 253u8, 1.0))
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(bd)
+        color: .Some(fg)
+        corners: .Capsule
+        pad: ui.Insets.xy(7.0, 2.0)
+        font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+    })
+    v.text(key, label, st)
+}
+
+/// Crisp titled dark card matching the Crucible cyan-slate palette.
+pub fn crucible_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    subtle: bool,
+    build: |mut ui.View<Msg>| -> (),
+) {
+    let bg = if subtle { ui.Color.srgb(16u8, 23u8, 36u8, 0.92) } else { SLATE_BG }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(42u8, 58u8, 84u8, 0.8))
+        radius: 8.0
+        pad: ui.Insets.all(10.0)
+    })
+    let t_st = v.style(ui.Style.plain().with_font(ui.Font.sized(12.5, ui.FACE_SEMIBOLD)).with_color(TEXT_PRIMARY))
+    let s_st = v.style(ui.Style.plain().with_font(ui.Font.sized(10.5, ui.FACE_REGULAR)).with_color(TEXT_MUTED))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: st }) { mut v =>
+        v.col("hd", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("t", title, t_st)
+            if subtitle != "" {
+                v.text("s", subtitle, s_st)
+            }
+        }
+        build(mut v)
+    }
+}
+
+/// Subtle horizontal hairline divider.
+pub fn crucible_divider(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(40u8, 56u8, 80u8, 0.65)))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st }) { mut _ => }
+}

@@ -1,68 +1,68 @@
 /// Bridges CrucibleSession multi-physics state into the wgpu-native HD PBR 3D renderer.
 namespace crucible
 
-/// Computes ideal default camera framing for each of the 7 branded modes.
+/// Computes ideal hero camera framing for each of the 7 branded modes.
 pub fn default_camera_for_mode(mode: crucible_modes.GameMode) -> crucible_render.OrbitCamera {
     match mode {
         .OpenCrucible => crucible_render.OrbitCamera {
-            target: math.Vec3.new(0.2, 1.0, 0.2)
-            distance: 7.4
-            yaw_rad: 0.42
-            pitch_rad: 0.32
+            target: math.Vec3.new(0.15, 0.90, 0.25)
+            distance: 7.0
+            yaw_rad: 0.36
+            pitch_rad: 0.28
             fov_deg: 46.0
             near_m: 0.05
             far_m: 220.0
         }
         .CircuitFoundry => crucible_render.OrbitCamera {
-            target: math.Vec3.new(0.0, 0.30, 0.0)
-            distance: 2.95
-            yaw_rad: 0.38
-            pitch_rad: 0.62
-            fov_deg: 44.0
+            target: math.Vec3.new(0.0, 0.30, 0.02)
+            distance: 3.10
+            yaw_rad: 0.34
+            pitch_rad: 0.64
+            fov_deg: 42.0
             near_m: 0.03
             far_m: 120.0
         }
         .SpanWorks => crucible_render.OrbitCamera {
-            target: math.Vec3.new(0.0, 3.2, 0.0)
-            distance: 15.8
-            yaw_rad: 0.46
-            pitch_rad: 0.26
+            target: math.Vec3.new(0.0, 3.35, 0.0)
+            distance: 15.6
+            yaw_rad: 0.42
+            pitch_rad: 0.25
             fov_deg: 48.0
             near_m: 0.1
             far_m: 260.0
         }
         .CitadelSiege => crucible_render.OrbitCamera {
-            target: math.Vec3.new(0.8, 1.8, 0.0)
-            distance: 12.6
-            yaw_rad: 0.56
-            pitch_rad: 0.28
+            target: math.Vec3.new(0.2, 2.0, 0.0)
+            distance: 14.8
+            yaw_rad: 0.14
+            pitch_rad: 0.22
             fov_deg: 48.0
             near_m: 0.1
             far_m: 260.0
         }
         .AeroLab => crucible_render.OrbitCamera {
-            target: math.Vec3.new(0.0, 1.2, -0.3)
-            distance: 4.6
-            yaw_rad: 0.52
-            pitch_rad: 0.30
-            fov_deg: 48.0
+            target: math.Vec3.new(0.0, 1.75, -0.4)
+            distance: 6.4
+            yaw_rad: 0.42
+            pitch_rad: 0.20
+            fov_deg: 46.0
             near_m: 0.04
             far_m: 200.0
         }
         .BlastRange => crucible_render.OrbitCamera {
-            target: math.Vec3.new(1.35, 1.05, 0.0)
-            distance: 6.2
-            yaw_rad: 0.72
-            pitch_rad: 0.30
-            fov_deg: 48.0
+            target: math.Vec3.new(0.15, 1.05, 0.0)
+            distance: 8.2
+            yaw_rad: 0.58
+            pitch_rad: 0.24
+            fov_deg: 46.0
             near_m: 0.04
             far_m: 200.0
         }
         .MaterialsBench => crucible_render.OrbitCamera {
             target: math.Vec3.new(0.0, 0.55, 0.0)
-            distance: 5.8
-            yaw_rad: 0.30
-            pitch_rad: 0.36
+            distance: 6.8
+            yaw_rad: 0.28
+            pitch_rad: 0.32
             fov_deg: 45.0
             near_m: 0.04
             far_m: 180.0
@@ -70,17 +70,25 @@ pub fn default_camera_for_mode(mode: crucible_modes.GameMode) -> crucible_render
     }
 }
 
-/// Renders the current `CrucibleSession` frame via `Renderer3D` into `out_bgra`,
-/// uploading any newly imported STL meshes on demand.
+/// Renders the current `CrucibleSession` frame via `Renderer3D` into `out_rgba`,
+/// resetting STL GPU slots on mode switch and applying selection/hover/emissive flags.
 pub fn render_session_frame(
     mut ren: crucible_render.Renderer3D,
+    mut last_scene_gen: u64,
     session: crucible_modes.CrucibleSession,
     cam: crucible_render.OrbitCamera,
     gfx: crucible_render.GraphicsSettings,
+    selected_id: i32,
+    hover_id: i32,
     vp_w: u32,
     vp_h: u32,
-    mut out_bgra: [u8]
+    mut out_rgba: [u8]
 ) -> bool needs { crucible_render.R3dNative } {
+    // Release old STL GPU slots cleanly on scene reset / mode switch so slots never leak or go stale!
+    if session.scene_gen != last_scene_gen {
+        ren.clear_stl_meshes()
+        last_scene_gen = session.scene_gen
+    }
     // Lazily upload any STL meshes present in the physics world
     for si in 0..session.physics.stl_parts.len() {
         let su = si.to_u32()
@@ -96,7 +104,7 @@ pub fn render_session_frame(
     insts.push(crucible_render.make_ground_instance(session.physics.config.ground_y.to_f32()))
     slots.push(crucible_render.MESH_GROUND)
 
-    // 2. All alive rigid bodies (primitives & imported STL parts)
+    // 2. All alive rigid bodies (primitives, bevel boxes, toroid inductors, turret roofs, STL parts)
     for i in 0..session.physics.bodies.len() {
         let b = session.physics.bodies[i]
         if !b.alive { continue }
@@ -104,18 +112,102 @@ pub fn render_session_frame(
         let (slot, scale) = match b.shape {
             .Box { half } => (crucible_render.MESH_BOX, half.to_f32())
             .Sphere { radius } => (crucible_render.MESH_SPHERE, math.Vec3.splat(radius.to_f32()))
-            .Cylinder { radius, half_height } => (crucible_render.MESH_CYLINDER, math.Vec3.new(radius.to_f32(), half_height.to_f32(), radius.to_f32()))
+            .Cylinder { radius, half_height } => {
+                if b.label == "L1_Choke" {
+                    (crucible_render.MESH_TORUS, math.Vec3.new(radius.to_f32(), half_height.to_f32() * 1.45, radius.to_f32()))
+                } else {
+                    (crucible_render.MESH_CYLINDER, math.Vec3.new(radius.to_f32(), half_height.to_f32(), radius.to_f32()))
+                }
+            }
             .StlMesh { stl_index, .. } => (crucible_render.MESH_STL_BASE + stl_index, math.Vec3.splat(1.0))
         }
-        insts.push(crucible_render.make_body_instance(
-            b.pos, b.rot, scale, mat,
-            b.temp_k, b.voltage_v, b.current_a, b.stress_ratio, b.signed_stress_pa, b.melt_fraction
-        ))
+
+        let bid_i = b.id.to_i32()
+        let flags: u32 = 0u32
+        if bid_i == selected_id { flags = flags | 1u32 }
+        else if bid_i == hover_id { flags = flags | 2u32 }
+
+        let draw_mat = mat
+        let draw_cur = b.current_a
+        // Glowing CircuitFoundry status LED driven by real MNA current!
+        if bid_i == session.led_body_id && session.circuits.led_brightness > 0.05 {
+            flags = flags | 4u32
+            draw_mat.albedo_r = session.circuits.led_rgb[0]
+            draw_mat.albedo_g = session.circuits.led_rgb[1]
+            draw_mat.albedo_b = session.circuits.led_rgb[2]
+            draw_cur = session.circuits.led_brightness.to_f64()
+        } else if bid_i == session.heater_body_id && session.heater_enabled && b.temp_k > 650.0 {
+            flags = flags | 4u32
+            draw_mat.albedo_r = 1.0
+            draw_mat.albedo_g = 0.36
+            draw_mat.albedo_b = 0.08
+            draw_cur = std.f64.min(1.6, (b.temp_k - 600.0) / 650.0)
+        }
+
+        let inst = crucible_render.make_body_instance_ex(
+            b.pos, b.rot, scale, draw_mat,
+            b.temp_k, b.voltage_v, draw_cur, b.stress_ratio, b.signed_stress_pa, b.melt_fraction,
+            flags
+        )
+        // Custom procedural markings: Helipad / Launchpad stencil (surface_kind = 14)
+        if b.label == "helipad" || b.label == "launch_pad" {
+            inst.meta[0] = 14.0
+        }
+        insts.push(inst)
         slots.push(slot)
+
+        // Decorative Slate Shingle conical roofs (surface_kind = 13) atop Citadel Siege flanking turrets
+        if b.label == "turret_n" || b.label == "turret_s" {
+            if session.reg.get_props(crucible_materials.MAT_BASALT) is .Some(roof_mat) {
+                let roof_pos = b.pos.add(math.DVec3.new(0.0, 2.95, 0.0))
+                let r_inst = crucible_render.make_body_instance_ex(
+                    roof_pos, b.rot, math.Vec3.new(1.06, 0.72, 1.06), roof_mat,
+                    b.temp_k, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32
+                )
+                r_inst.meta[0] = 13.0
+                insts.push(r_inst)
+                slots.push(crucible_render.MESH_CONE)
+            }
+        }
+
+        // Visual polish on Span Works engineering truck: tinted windshield & warm headlights
+        if b.label == "truck_cab" {
+            if session.reg.get_props(crucible_materials.MAT_SODA_GLASS) is .Some(glass_mat) {
+                let ws_mat = glass_mat
+                ws_mat.albedo_r = 0.22; ws_mat.albedo_g = 0.44; ws_mat.albedo_b = 0.62
+                ws_mat.roughness = 0.08; ws_mat.metallic = 0.12
+                let ws_pos = b.pos.add(b.rot.mul_vec3(math.DVec3.new(0.415, 0.09, 0.0)))
+                insts.push(crucible_render.make_body_instance_ex(
+                    ws_pos, b.rot, math.Vec3.new(0.02, 0.14, 0.42), ws_mat,
+                    b.temp_k, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32
+                ))
+                slots.push(crucible_render.MESH_BOX)
+            }
+        }
+        if b.label == "truck_chassis" {
+            if session.reg.get_props(crucible_materials.MAT_ACRYLIC) is .Some(hl_mat) {
+                let bulb = hl_mat
+                bulb.albedo_r = 1.0; bulb.albedo_g = 0.90; bulb.albedo_b = 0.62
+                let z_offs: [f64; 2] = [-0.36, 0.36]
+                for zi in 0..2u64 {
+                    let hp = b.pos.add(b.rot.mul_vec3(math.DVec3.new(1.06, 0.04, z_offs[zi])))
+                    insts.push(crucible_render.make_body_instance_ex(
+                        hp, b.rot, math.Vec3.new(0.03, 0.055, 0.09), bulb,
+                        b.temp_k, 12.0, 0.95, 0.0, 0.0, 0.0, 4u32
+                    ))
+                    slots.push(crucible_render.MESH_BOX)
+                }
+            }
+        }
     }
 
-    // 3. Spinning BEM propeller blur disks for drones
+    // 3. Spinning pitched BEM propeller blades + high-RPM motion blur disk + drone nav beacons!
     if session.reg.get_props(crucible_materials.MAT_NYLON_6) is .Some(prop_mat) {
+        let blade_mat = prop_mat
+        blade_mat.albedo_r = 0.14
+        blade_mat.albedo_g = 0.16
+        blade_mat.albedo_b = 0.20
+        blade_mat.roughness = 0.28
         for ri in 0..session.aero.rotors.len() {
             let r = session.aero.rotors[ri]
             let bi = r.body_id.to_u64()
@@ -123,15 +215,65 @@ pub fn render_session_frame(
             let b = session.physics.bodies[bi]
             let wpos = b.pos.add(b.rot.mul_vec3(r.local_pos))
             let rad = r.radius_m.to_f32()
-            insts.push(crucible_render.make_body_instance(
-                wpos, b.rot, math.Vec3.new(rad, 0.004, rad), prop_mat,
-                b.temp_k, 12.0, (r.rpm / 1000.0), 0.1, 0.0, 0.0
+            let spin_q = b.rot.mul(math.DQuat.from_rotation_y(r.phase_rad))
+            // Crisp physical twin-blade propeller
+            insts.push(crucible_render.make_body_instance_ex(
+                wpos, spin_q, math.Vec3.new(rad, 0.022, rad), blade_mat,
+                b.temp_k, 12.0, (r.rpm / 1000.0), 0.1, 0.0, 0.0, 0u32
             ))
-            slots.push(crucible_render.MESH_CYLINDER)
+            slots.push(crucible_render.MESH_ROTOR_BLADE)
+            // Subtle high-speed rotor second cross-blade ghost at high RPM
+            if r.rpm > 2500.0 {
+                let ghost_q = b.rot.mul(math.DQuat.from_rotation_y(r.phase_rad + 1.5707963))
+                insts.push(crucible_render.make_body_instance_ex(
+                    wpos.add(math.DVec3.new(0.0, 0.002, 0.0)), ghost_q, math.Vec3.new(rad * 0.94, 0.008, rad * 0.94), blade_mat,
+                    b.temp_k, 12.0, (r.rpm / 1000.0), 0.05, 0.0, 0.0, 0u32
+                ))
+                slots.push(crucible_render.MESH_ROTOR_BLADE)
+            }
         }
     }
 
-    // 4. Emissive HDR fireballs, smoke plumes, sparks & expanding Mach shockwave rings
+    // Drone emissive navigation lights (green port, red starboard, pulsing armed strobe!)
+    if session.drone_body_id >= 0i32 {
+        let di = session.drone_body_id.to_u64()
+        if di < session.physics.bodies.len() && session.physics.bodies[di].alive {
+            let db = session.physics.bodies[di]
+            if session.reg.get_props(crucible_materials.MAT_ACRYLIC) is .Some(nav_base) {
+                let nav_l = nav_base
+                nav_l.albedo_r = 0.08; nav_l.albedo_g = 1.0; nav_l.albedo_b = 0.36
+                insts.push(crucible_render.make_body_instance_ex(
+                    db.pos.add(db.rot.mul_vec3(math.DVec3.new(-0.18, 0.025, -0.18))),
+                    db.rot, math.Vec3.splat(0.024), nav_l,
+                    300.0, 5.0, 1.35, 0.0, 0.0, 0.0, 4u32
+                ))
+                slots.push(crucible_render.MESH_SPHERE)
+
+                let nav_r = nav_base
+                nav_r.albedo_r = 1.0; nav_r.albedo_g = 0.14; nav_r.albedo_b = 0.12
+                insts.push(crucible_render.make_body_instance_ex(
+                    db.pos.add(db.rot.mul_vec3(math.DVec3.new(0.18, 0.025, -0.18))),
+                    db.rot, math.Vec3.splat(0.024), nav_r,
+                    300.0, 5.0, 1.35, 0.0, 0.0, 0.0, 4u32
+                ))
+                slots.push(crucible_render.MESH_SPHERE)
+
+                if session.payload_body_id >= 0i32 && session.rc.armed {
+                    let pulse = 0.35 + 1.25 * std.f64.max(0.0, std.f64.sin(session.physics.sim_time_s * 12.0))
+                    let strobe = nav_base
+                    strobe.albedo_r = 1.0; strobe.albedo_g = 0.52; strobe.albedo_b = 0.06
+                    insts.push(crucible_render.make_body_instance_ex(
+                        db.pos.add(db.rot.mul_vec3(math.DVec3.new(0.0, 0.085, 0.0))),
+                        db.rot, math.Vec3.splat(0.026), strobe,
+                        300.0, 5.0, pulse, 0.0, 0.0, 0.0, 4u32
+                    ))
+                    slots.push(crucible_render.MESH_SPHERE)
+                }
+            }
+        }
+    }
+
+    // 4. Emissive HDR fireballs, smoke plumes, sparks, shockwaves & airflow slipstream puffs
     let parts: Vec<crucible_render.R3dParticle> = Vec.with_capacity<crucible_render.R3dParticle>(session.aero.particles.len())
     for pi in 0..session.aero.particles.len() {
         let p = session.aero.particles[pi]
@@ -149,5 +291,5 @@ pub fn render_session_frame(
     }
 
     let cfg = crucible_render.build_frame_config(cam, gfx, vp_w, vp_h, session.physics.sim_time_s.to_f32())
-    ren.render_frame(cfg, insts.view_of(), slots.view_of(), parts.view_of(), mut out_bgra)
+    ren.render_frame(cfg, insts.view_of(), slots.view_of(), parts.view_of(), mut out_rgba)
 }

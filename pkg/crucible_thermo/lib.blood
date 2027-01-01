@@ -22,6 +22,13 @@ pub struct HeatInjection {
     pub power_w: f64
 }
 
+/// External dt-independent thermal energy pulse injection (e.g. blast flash heating).
+@derive(Copy)
+pub struct EnergyInjection {
+    pub body_id: u32
+    pub energy_j: f64
+}
+
 /// Electrical boundary terminal clamped to a physical body (enables bulk physical short-circuits).
 @derive(Copy)
 pub struct BodyTerminal {
@@ -43,8 +50,10 @@ pub struct ThermoField {
     pub config: ThermoConfig
     pub terminals: Vec<BodyTerminal>
     pub pending_heat: Vec<HeatInjection>
+    pub pending_energy: Vec<EnergyInjection>
     pub events: Vec<ThermoEvent>
     pub ignited_bodies: Vec<bool>
+    pub fuel_remaining: Vec<f64>
 }
 
 pub fn ThermoField.new(config: ThermoConfig) -> ThermoField {
@@ -52,8 +61,10 @@ pub fn ThermoField.new(config: ThermoConfig) -> ThermoField {
         config
         terminals: []
         pending_heat: []
+        pending_energy: []
         events: []
         ignited_bodies: []
+        fuel_remaining: []
     }
 }
 
@@ -63,8 +74,45 @@ pub fn ThermoField.inject_heat(mut tf: ThermoField, body_id: u32, cell_idx: i32,
     }
 }
 
+/// Queues a dt-independent thermal energy impulse (Joules) applied once on the next step.
+pub fn ThermoField.inject_energy_j(mut tf: ThermoField, body_id: u32, energy_j: f64) {
+    if std.f64.is_finite(energy_j) && energy_j != 0.0 {
+        tf.pending_energy.push(EnergyInjection { body_id, energy_j })
+    }
+}
+
 pub fn ThermoField.add_terminal(mut tf: ThermoField, body_id: u32, voltage_v: f64, source_r_ohm: f64) {
     tf.terminals.push(BodyTerminal { body_id, voltage_v, source_r_ohm: std.f64.max(source_r_ohm, 1.0e-4) })
+}
+
+/// Sets a body's temperature and synchronizes all internal STL multi-physics cells when applicable.
+pub fn set_body_temp(mut world: crucible_physics.PhysicsWorld, body_id: u32, temp_k: f64, max_temp_k: f64) {
+    let idx = body_id.to_u64()
+    if idx >= world.bodies.len() { return }
+    let t = clamp_temp(temp_k, max_temp_k)
+    world.bodies[idx].temp_k = t
+    let stl_idx = world.bodies[idx].stl_part_idx
+    if stl_idx >= 0i32 {
+        let si = stl_idx.to_u64()
+        if si < world.stl_parts.len() {
+            for ci in 0..world.stl_parts[si].cell_grid.cells.len() {
+                world.stl_parts[si].cell_grid.cells[ci].temp_k = t
+            }
+        }
+    }
+}
+
+priv fn shift_stl_cells(mut world: crucible_physics.PhysicsWorld, body_idx: u64, delta_t: f64, max_t: f64) {
+    if std.f64.abs(delta_t) < 1.0e-9 { return }
+    let stl_idx = world.bodies[body_idx].stl_part_idx
+    if stl_idx < 0i32 { return }
+    let si = stl_idx.to_u64()
+    if si >= world.stl_parts.len() { return }
+    let clen = world.stl_parts[si].cell_grid.cells.len()
+    for ci in 0..clen {
+        let nt = clamp_temp(world.stl_parts[si].cell_grid.cells[ci].temp_k + delta_t, max_t)
+        world.stl_parts[si].cell_grid.cells[ci].temp_k = nt
+    }
 }
 
 priv fn harmonic_mean(a: f64, b: f64) -> f64 {
@@ -81,7 +129,8 @@ priv fn body_heat_capacity(b: crucible_physics.RigidBody, reg: crucible_material
 }
 
 /// Steps 3D Fourier thermal conduction, internal STL cell diffusion, wind-coupled convection,
-/// Stefan-Boltzmann blackbody radiation, bulk electrical short-circuit Joule heating, and ignition.
+/// Stefan-Boltzmann blackbody radiation, bulk electrical short-circuit Joule heating, latent-heat
+/// melting/refreezing plateau, fuel-limited combustion, and ignition.
 pub fn ThermoField.step(
     mut tf: ThermoField,
     mut world: crucible_physics.PhysicsWorld,
@@ -92,12 +141,13 @@ pub fn ThermoField.step(
     if !(dt > 0.0) || !std.f64.is_finite(dt) { return }
     let n = world.bodies.len()
     while tf.ignited_bodies.len() < n { tf.ignited_bodies.push(false) }
+    while tf.fuel_remaining.len() < n { tf.fuel_remaining.push(1.0) }
     tf.events.clear()
 
     let sub = if tf.config.thermal_substeps < 1u32 { 1u32 } else { tf.config.thermal_substeps }
     let h_dt = dt / sub.to_f64()
 
-    // 1. Apply queued heat injections (from circuits / heaters / blast flashes)
+    // 1a. Apply queued continuous heat power injections (W * dt)
     for hi in 0..tf.pending_heat.len() {
         let inj = tf.pending_heat[hi]
         let idx = inj.body_id.to_u64()
@@ -116,28 +166,40 @@ pub fn ThermoField.step(
                 let cell_cap = std.f64.max(world.stl_parts[si].cell_grid.cells[ci].volume_m3 * mat_p.density * mat_p.specific_heat, 1.0e-5)
                 let new_t = world.stl_parts[si].cell_grid.cells[ci].temp_k + (inj.power_w * dt) / cell_cap
                 world.stl_parts[si].cell_grid.cells[ci].temp_k = clamp_temp(new_t, tf.config.max_temp_k)
+                let clen = world.stl_parts[si].cell_grid.cells.len()
+                if clen > 0 {
+                    let s_t: f64 = 0.0
+                    for k in 0..clen { s_t += world.stl_parts[si].cell_grid.cells[k].temp_k }
+                    world.bodies[idx].temp_k = s_t / clen.to_f64()
+                }
             }
         } else {
             let new_t = world.bodies[idx].temp_k + d_t
             world.bodies[idx].temp_k = clamp_temp(new_t, tf.config.max_temp_k)
-            if stl_idx >= 0i32 {
-                let si = stl_idx.to_u64()
-                if si < world.stl_parts.len() {
-                    for ci in 0..world.stl_parts[si].cell_grid.cells.len() {
-                        world.stl_parts[si].cell_grid.cells[ci].temp_k = clamp_temp(world.stl_parts[si].cell_grid.cells[ci].temp_k + d_t, tf.config.max_temp_k)
-                    }
-                }
-            }
+            shift_stl_cells(mut world, idx, d_t, tf.config.max_temp_k)
         }
     }
     tf.pending_heat.clear()
+
+    // 1b. Apply queued dt-independent thermal energy impulses (Joules)
+    for ei in 0..tf.pending_energy.len() {
+        let inj = tf.pending_energy[ei]
+        let idx = inj.body_id.to_u64()
+        if idx >= n || !world.bodies[idx].alive { continue }
+        let cap = body_heat_capacity(world.bodies[idx], reg)
+        let d_t = inj.energy_j / cap
+        let new_t = world.bodies[idx].temp_k + d_t
+        world.bodies[idx].temp_k = clamp_temp(new_t, tf.config.max_temp_k)
+        shift_stl_cells(mut world, idx, d_t, tf.config.max_temp_k)
+    }
+    tf.pending_energy.clear()
 
     // 2. Bulk physical electrical conduction & Joule heating across touching conductive bodies
     step_bulk_electrical_conduction(mut tf, mut world, dt, reg)
 
     // 3. Sub-stepped Fourier thermal conduction + internal STL cells + convection + radiation
     for _ in 0..sub {
-        // 3a. Inter-body conduction across active contacts
+        // 3a. Inter-body conduction across deduplicated active contacts
         for ci in 0..world.contacts.len() {
             let c = world.contacts[ci]
             if c.body_b == crucible_physics.GROUND_BODY_ID { continue }
@@ -160,15 +222,24 @@ pub fn ThermoField.step(
             conduct_between_bodies(mut world, ia, ib, area, h_dt, tf.config.max_temp_k, reg)
         }
 
-        // 3c. Internal 3D STL cell grid Fourier diffusion
+        // 3c. Internal 3D STL cell grid Fourier diffusion (syncs with body temp deltas!)
         for i in 0..n {
             if !world.bodies[i].alive || world.bodies[i].stl_part_idx < 0i32 { continue }
             let si = world.bodies[i].stl_part_idx.to_u64()
             if si >= world.stl_parts.len() { continue }
             let .Some(mat) = reg.get_props(world.bodies[i].material_id) else { continue }
-            step_stl_cell_grid_thermal(mut world.stl_parts[si].cell_grid, mat, h_dt, tf.config.max_temp_k)
-            // Update bulk body temp as cell average
             let cells_len = world.stl_parts[si].cell_grid.cells.len()
+            if cells_len > 0 {
+                // Reconcile any external bulk body temp change (e.g. conduction/Joule/init) into cells
+                let prev_sum: f64 = 0.0
+                for ci in 0..cells_len { prev_sum += world.stl_parts[si].cell_grid.cells[ci].temp_k }
+                let prev_avg = prev_sum / cells_len.to_f64()
+                let bulk_delta = world.bodies[i].temp_k - prev_avg
+                if std.f64.abs(bulk_delta) > 0.01 {
+                    shift_stl_cells(mut world, i, bulk_delta, tf.config.max_temp_k)
+                }
+            }
+            step_stl_cell_grid_thermal(mut world.stl_parts[si].cell_grid, mat, h_dt, tf.config.max_temp_k)
             if cells_len > 0 {
                 let sum_t: f64 = 0.0
                 for ci in 0..cells_len { sum_t += world.stl_parts[si].cell_grid.cells[ci].temp_k }
@@ -176,7 +247,7 @@ pub fn ThermoField.step(
             }
         }
 
-        // 3d. Convection, Stefan-Boltzmann radiation, phase change & ignition checks
+        // 3d. Convection, Stefan-Boltzmann radiation, fuel-depleted combustion, isothermal latent-heat plateau & ignition
         for i in 0..n {
             if !world.bodies[i].alive { continue }
             let .Some(mat) = reg.get_props(world.bodies[i].material_id) else { continue }
@@ -199,29 +270,67 @@ pub fn ThermoField.step(
                 net_w -= mat.emissivity * crucible_materials.STEFAN_BOLTZMANN * area * (t4 - ta4)
             }
 
-            // Active combustion exothermic heating (wood, pitch, thermite, burning polymers)
+            // Fuel-limited active combustion exothermic heating (wood, pitch, thermite, burning polymers)
             if tf.ignited_bodies[i] && mat.burn_energy > 0.0 && !mat.is_high_explosive {
-                let burn_power = world.bodies[i].mass * mat.burn_energy * 0.08
-                net_w += burn_power
-            }
-
-            // Stability-clamped temperature step
-            let d_t = (net_w * h_dt) / cap
-            let clamped_dt = if d_t > 250.0 { 250.0 } else if d_t < -250.0 { -250.0 } else { d_t }
-            let next_t = clamp_temp(t + clamped_dt, tf.config.max_temp_k)
-            world.bodies[i].temp_k = next_t
-
-            // Phase melt fraction & ignition events
-            if next_t >= mat.melting_point_k {
-                let dm = std.f64.max((next_t - mat.melting_point_k) * mat.specific_heat / std.f64.max(mat.latent_heat, 1.0e4), 0.01)
-                let prev_m = world.bodies[i].melt_fraction
-                let next_m = std.f64.min(1.0, prev_m + dm)
-                world.bodies[i].melt_fraction = next_m
-                if prev_m < 1.0 && next_m >= 1.0 {
-                    tf.events.push(.Melted { body_id: world.bodies[i].id })
+                let fuel_left = tf.fuel_remaining[i]
+                if fuel_left > 0.0 {
+                    let total_e = world.bodies[i].mass * mat.burn_energy
+                    let burn_rate_e = total_e * 0.08 * h_dt
+                    let used_e = std.f64.min(burn_rate_e, total_e * fuel_left)
+                    if total_e > 1.0e-6 {
+                        tf.fuel_remaining[i] = std.f64.max(0.0, fuel_left - used_e / total_e)
+                    }
+                    net_w += used_e / std.f64.max(h_dt, 1.0e-6)
+                    if tf.fuel_remaining[i] <= 0.0 {
+                        tf.ignited_bodies[i] = false
+                    }
+                } else {
+                    tf.ignited_bodies[i] = false
                 }
             }
-            if mat.ignition_temp_k > 0.0 && next_t >= mat.ignition_temp_k && !tf.ignited_bodies[i] {
+
+            // Stability-clamped temperature step with isothermal latent-heat melting/refreezing plateau
+            let d_t = (net_w * h_dt) / cap
+            let clamped_dt = if d_t > 250.0 { 250.0 } else if d_t < -250.0 { -250.0 } else { d_t }
+            let raw_next = clamp_temp(t + clamped_dt, tf.config.max_temp_k)
+            let tm = mat.melting_point_k
+            let total_latent = std.f64.max(world.bodies[i].mass * mat.latent_heat, 1.0)
+            let next_t = raw_next
+            let prev_m = world.bodies[i].melt_fraction
+            if mat.latent_heat > 0.0 {
+                if raw_next > tm && prev_m < 1.0 && (t <= tm + 0.5 || prev_m > 0.0) {
+                    let excess_j = (raw_next - tm) * cap
+                    let melt_add = excess_j / total_latent
+                    let new_m = prev_m + melt_add
+                    if new_m >= 1.0 {
+                        let rem_j = (new_m - 1.0) * total_latent
+                        world.bodies[i].melt_fraction = 1.0
+                        next_t = clamp_temp(tm + rem_j / cap, tf.config.max_temp_k)
+                    } else {
+                        world.bodies[i].melt_fraction = new_m
+                        next_t = tm
+                    }
+                    if prev_m < 1.0 && world.bodies[i].melt_fraction >= 1.0 {
+                        tf.events.push(.Melted { body_id: world.bodies[i].id })
+                    }
+                } else if raw_next < tm && prev_m > 0.0 {
+                    let deficit_j = (tm - raw_next) * cap
+                    let freeze_sub = deficit_j / total_latent
+                    let new_m = prev_m - freeze_sub
+                    if new_m <= 0.0 {
+                        let rem_j = (-new_m) * total_latent
+                        world.bodies[i].melt_fraction = 0.0
+                        next_t = clamp_temp(tm - rem_j / cap, tf.config.max_temp_k)
+                    } else {
+                        world.bodies[i].melt_fraction = new_m
+                        next_t = tm
+                    }
+                }
+            }
+            world.bodies[i].temp_k = next_t
+            shift_stl_cells(mut world, i, next_t - t, tf.config.max_temp_k)
+
+            if mat.ignition_temp_k > 0.0 && next_t >= mat.ignition_temp_k && !tf.ignited_bodies[i] && tf.fuel_remaining[i] > 0.0 {
                 tf.ignited_bodies[i] = true
                 tf.events.push(.Ignited { body_id: world.bodies[i].id })
             }
@@ -270,9 +379,12 @@ priv fn step_stl_cell_grid_thermal(
 ) {
     let count = grid.cells.len()
     if count <= 1 { return }
-    let d_avg = (grid.cell_size.x + grid.cell_size.y + grid.cell_size.z) / 3.0
-    let safe_d = std.f64.max(d_avg, 1.0e-4)
-    let area = safe_d * safe_d
+    let csx = std.f64.max(grid.cell_size.x, 1.0e-4)
+    let csy = std.f64.max(grid.cell_size.y, 1.0e-4)
+    let csz = std.f64.max(grid.cell_size.z, 1.0e-4)
+    let area_x = csy * csz
+    let area_y = csx * csz
+    let area_z = csx * csy
 
     let delta_t: Vec<f64> = Vec.with_capacity<f64>(count)
     for _ in 0..count { delta_t.push(0.0) }
@@ -280,16 +392,33 @@ priv fn step_stl_cell_grid_thermal(
     for i in 0..count {
         let ti = grid.cells[i].temp_k
         let ci_cap = std.f64.max(grid.cells[i].volume_m3 * mat.density * mat.specific_heat, 1.0e-5)
-        let k_th = crucible_materials.thermal_conductivity_at(mat, ti)
+        let ki = crucible_materials.thermal_conductivity_at(mat, ti)
+        let ix_i = grid.cells[i].ix
+        let iy_i = grid.cells[i].iy
+        let iz_i = grid.cells[i].iz
         let nbrs = grid.cells[i].neighbors.len()
         for ni in 0..nbrs {
             let j = grid.cells[i].neighbors[ni].to_u64()
             if j <= i || j >= count { continue }
             let tj = grid.cells[j].temp_k
             let diff = ti - tj
+            let kj = crucible_materials.thermal_conductivity_at(mat, tj)
+            let k_eff = harmonic_mean(ki, kj)
+            let face_a = area_x
+            let dist = csx
+            if grid.cells[j].iy != iy_i {
+                face_a = area_y
+                dist = csy
+            } else if grid.cells[j].iz != iz_i {
+                face_a = area_z
+                dist = csz
+            } else if grid.cells[j].ix == ix_i {
+                face_a = area_x
+                dist = csx
+            }
             let cj_cap = std.f64.max(grid.cells[j].volume_m3 * mat.density * mat.specific_heat, 1.0e-5)
             let max_e = 0.20 * std.f64.abs(diff) * (ci_cap * cj_cap) / (ci_cap + cj_cap)
-            let raw_e = (k_th * area / safe_d) * diff * dt
+            let raw_e = (k_eff * face_a / dist) * diff * dt
             let e = if raw_e > max_e { max_e } else if raw_e < -max_e { -max_e } else { raw_e }
             delta_t[i] -= e / ci_cap
             delta_t[j] += e / cj_cap
@@ -301,28 +430,35 @@ priv fn step_stl_cell_grid_thermal(
 }
 
 /// Bulk physical electrical solver: propagates terminal voltages across touching conductive bodies
-/// (e.g. dropping a steel wrench across two battery lugs) and injects real I^2*R Joule heating.
+/// with exact Norton terminal source resistance, zeros disconnected floating potentials, and injects I^2*R Joule heat.
 priv fn step_bulk_electrical_conduction(
     mut tf: ThermoField,
     mut world: crucible_physics.PhysicsWorld,
     dt: f64,
     reg: crucible_materials.MaterialRegistry
 ) {
-    if tf.terminals.len() == 0 { return }
     let n = world.bodies.len()
-    let has_fixed: Vec<bool> = Vec.with_capacity<bool>(n)
-    let fixed_v: Vec<f64> = Vec.with_capacity<f64>(n)
+    if tf.terminals.len() == 0 {
+        for i in 0..n {
+            world.bodies[i].voltage_v = 0.0
+            world.bodies[i].current_a = 0.0
+        }
+        return
+    }
+    let term_g: Vec<f64> = Vec.with_capacity<f64>(n)
+    let term_gv: Vec<f64> = Vec.with_capacity<f64>(n)
     for i in 0..n {
-        has_fixed.push(false)
-        fixed_v.push(0.0)
+        term_g.push(0.0)
+        term_gv.push(0.0)
         world.bodies[i].current_a = 0.0
     }
     for ti in 0..tf.terminals.len() {
         let term = tf.terminals[ti]
         let idx = term.body_id.to_u64()
         if idx < n && world.bodies[idx].alive {
-            has_fixed[idx] = true
-            fixed_v[idx] = term.voltage_v
+            let g_src = 1.0 / std.f64.max(term.source_r_ohm, 1.0e-4)
+            term_g[idx] += g_src
+            term_gv[idx] += g_src * term.voltage_v
             world.bodies[idx].voltage_v = term.voltage_v
         }
     }
@@ -358,17 +494,20 @@ priv fn step_bulk_electrical_conduction(
         }
     }
 
-    if edge_a.len() == 0 { return }
-
-    // Gauss-Seidel nodal voltage relaxation (16 sweeps)
-    for _ in 0..16u64 {
+    if edge_a.len() == 0 {
         for i in 0..n {
-            if has_fixed[i] {
-                world.bodies[i].voltage_v = fixed_v[i]
-                continue
+            if term_g[i] <= 0.0 {
+                world.bodies[i].voltage_v = 0.0
             }
-            let sum_gv: f64 = 0.0
-            let sum_g: f64 = 0.0
+        }
+        return
+    }
+
+    // Gauss-Seidel nodal voltage relaxation including Norton source resistance (64 sweeps)
+    for _ in 0..64u64 {
+        for i in 0..n {
+            let sum_gv = term_gv[i]
+            let sum_g = term_g[i]
             for e in 0..edge_a.len() {
                 if edge_a[e] == i {
                     sum_gv += edge_g[e] * world.bodies[edge_b[e]].voltage_v
@@ -380,19 +519,20 @@ priv fn step_bulk_electrical_conduction(
             }
             if sum_g > 1.0e-9 {
                 world.bodies[i].voltage_v = sum_gv / sum_g
+            } else {
+                world.bodies[i].voltage_v = 0.0
             }
         }
     }
 
-    // Compute branch currents & Joule heating P = V^2 * G (with realistic source-resistance current cap)
+    // Compute branch currents & Joule heating P = V*I (exact KCL matching the stamped edge_g & Norton term_g)
     for e in 0..edge_a.len() {
         let ia = edge_a[e]
         let ib = edge_b[e]
         let dv = world.bodies[ia].voltage_v - world.bodies[ib].voltage_v
-        let r_branch = 1.0 / edge_g[e] + 0.02 // include contact + terminal ESR
-        let current = dv / r_branch
+        let current = dv * edge_g[e]
         let abs_i = std.f64.abs(current)
-        let power = current * current * r_branch
+        let power = dv * current
         world.bodies[ia].current_a += abs_i
         world.bodies[ib].current_a += abs_i
         let cap_a = body_heat_capacity(world.bodies[ia], reg)

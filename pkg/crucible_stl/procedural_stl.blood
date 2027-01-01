@@ -1,6 +1,11 @@
 /// Procedural STL geometry builders (0 bytes of static asset files on disk).
 namespace crucible_stl
 
+priv fn push_tri(mut tris: Vec<StlTriangle>, a: math.DVec3, b: math.DVec3, c: math.DVec3) {
+    let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    tris.push(StlTriangle { normal: n, v0: a, v1: b, v2: c })
+}
+
 priv fn push_quad(mut tris: Vec<StlTriangle>, a: math.DVec3, b: math.DVec3, c: math.DVec3, d: math.DVec3) {
     let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
     tris.push(StlTriangle { normal: n, v0: a, v1: b, v2: c })
@@ -59,16 +64,216 @@ pub fn make_ibeam_stl_bytes(length: f64, height: f64, width: f64, flange_t: f64,
     encode_binary_stl(StlMesh { name: "ibeam", triangles: tris, aabb_min: bmin, aabb_max: bmax })
 }
 
-/// Generates a closed procedural X-quadcopter carbon frame STL byte buffer.
+priv fn rot_y_pt(center: math.DVec3, cy: f64, sy: f64, lx: f64, ly: f64, lz: f64) -> math.DVec3 {
+    math.DVec3.new(center.x + lx * cy + lz * sy, center.y + ly, center.z - lx * sy + lz * cy)
+}
+
+priv fn append_rot_box_y(mut tris: Vec<StlTriangle>, center: math.DVec3, half: math.DVec3, yaw_rad: f64) {
+    let cy = std.f64.cos(yaw_rad)
+    let sy = std.f64.sin(yaw_rad)
+    let x0 = -half.x
+    let x1 = half.x
+    let y0 = -half.y
+    let y1 = half.y
+    let z0 = -half.z
+    let z1 = half.z
+    let p000 = rot_y_pt(center, cy, sy, x0, y0, z0)
+    let p100 = rot_y_pt(center, cy, sy, x1, y0, z0)
+    let p110 = rot_y_pt(center, cy, sy, x1, y1, z0)
+    let p010 = rot_y_pt(center, cy, sy, x0, y1, z0)
+    let p001 = rot_y_pt(center, cy, sy, x0, y0, z1)
+    let p101 = rot_y_pt(center, cy, sy, x1, y0, z1)
+    let p111 = rot_y_pt(center, cy, sy, x1, y1, z1)
+    let p011 = rot_y_pt(center, cy, sy, x0, y1, z1)
+    push_quad(mut tris, p001, p101, p111, p011)
+    push_quad(mut tris, p100, p000, p010, p110)
+    push_quad(mut tris, p101, p100, p110, p111)
+    push_quad(mut tris, p000, p001, p011, p010)
+    push_quad(mut tris, p011, p111, p110, p010)
+    push_quad(mut tris, p000, p100, p101, p001)
+}
+
+priv fn append_cyl_y(mut tris: Vec<StlTriangle>, center: math.DVec3, radius: f64, half_h: f64, segs: u32) {
+    let pi2 = 6.283185307179586
+    let top_c = math.DVec3.new(center.x, center.y + half_h, center.z)
+    let bot_c = math.DVec3.new(center.x, center.y - half_h, center.z)
+    for i in 0..segs {
+        let a0 = pi2 * i.to_f64() / segs.to_f64()
+        let a1 = pi2 * (i + 1u32).to_f64() / segs.to_f64()
+        let c0 = std.f64.cos(a0)
+        let s0 = std.f64.sin(a0)
+        let c1 = std.f64.cos(a1)
+        let s1 = std.f64.sin(a1)
+        let b0 = math.DVec3.new(center.x + radius * c0, center.y - half_h, center.z + radius * s0)
+        let b1 = math.DVec3.new(center.x + radius * c1, center.y - half_h, center.z + radius * s1)
+        let t0 = math.DVec3.new(center.x + radius * c0, center.y + half_h, center.z + radius * s0)
+        let t1 = math.DVec3.new(center.x + radius * c1, center.y + half_h, center.z + radius * s1)
+        push_quad(mut tris, b0, t0, t1, b1)
+        let nt = math.DVec3.Y
+        tris.push(StlTriangle { normal: nt, v0: top_c, v1: t1, v2: t0 })
+        let nb = math.DVec3.new(0.0, -1.0, 0.0)
+        tris.push(StlTriangle { normal: nb, v0: bot_c, v1: b0, v2: b1 })
+    }
+}
+
+/// Generates a strictly disjoint, watertight procedural X-quadcopter carbon frame STL byte buffer.
 pub fn make_quad_frame_stl_bytes(arm_span: f64, thickness: f64) -> Vec<u8> {
     let tris: Vec<StlTriangle> = []
-    let hub = arm_span * 0.28
-    // Center PCB mounting hub
-    append_box_tris(mut tris, math.DVec3.ZERO, math.DVec3.new(hub * 0.5, thickness * 0.5, hub * 0.5))
-    // Two orthogonal motor arms
-    let arm_w = arm_span * 0.09
-    append_box_tris(mut tris, math.DVec3.ZERO, math.DVec3.new(arm_span * 0.5, thickness * 0.45, arm_w * 0.5))
-    append_box_tris(mut tris, math.DVec3.ZERO, math.DVec3.new(arm_w * 0.5, thickness * 0.45, arm_span * 0.5))
+    let hub_half = arm_span * 0.14
+    let th = thickness * 0.5
+    // Center fuselage hub
+    append_box_tris(mut tris, math.DVec3.ZERO, math.DVec3.new(hub_half, th, hub_half))
+    // 4 strictly disjoint diagonal X-arms extending outward from hub corners to motor pods
+    let arm_len = arm_span * 0.34
+    let arm_w = arm_span * 0.068
+    let pod_r = arm_span * 0.088
+    let r_start = hub_half * 1.44
+    let r_mid = r_start + arm_len * 0.5
+    let r_pod = r_start + arm_len + pod_r * 1.02
+    let angles: [f64; 4] = [0.7853981633974483, 2.356194490192345, -2.356194490192345, -0.7853981633974483]
+    for k in 0..4u64 {
+        let a = angles[k]
+        let cx = std.f64.cos(a)
+        let sz = -std.f64.sin(a)
+        append_rot_box_y(mut tris, math.DVec3.new(cx * r_mid, 0.0, sz * r_mid), math.DVec3.new(arm_len * 0.49, th * 0.85, arm_w * 0.5), a)
+        append_cyl_y(mut tris, math.DVec3.new(cx * r_pod, 0.0, sz * r_pod), pod_r, th * 1.15, 12u32)
+    }
     let (bmin, bmax) = compute_bounds(tris.view_of())
     encode_binary_stl(StlMesh { name: "quad_frame", triangles: tris, aabb_min: bmin, aabb_max: bmax })
+}
+
+/// Generates a watertight procedural spur gear STL (central drum + radial disjoint gear teeth).
+pub fn make_spur_gear_stl_bytes(pitch_r: f64, face_w: f64, teeth: u32) -> Vec<u8> {
+    let tris: Vec<StlTriangle> = []
+    let n_t = if teeth < 6u32 { 6u32 } else if teeth > 36u32 { 36u32 } else { teeth }
+    let root_r = pitch_r * 0.84
+    let half_w = face_w * 0.5
+    append_cyl_y(mut tris, math.DVec3.ZERO, root_r, half_w, n_t * 2u32)
+    // Raised center shaft hub boss
+    append_cyl_y(mut tris, math.DVec3.new(0.0, half_w + half_w * 0.25, 0.0), pitch_r * 0.34, half_w * 0.24, 16u32)
+    // Disjoint radial teeth starting just outside root_r
+    let tooth_h = pitch_r * 0.26
+    let tooth_w = (6.283185307179586 * pitch_r) / (n_t.to_f64() * 2.35)
+    let pi2 = 6.283185307179586
+    for i in 0..n_t {
+        let a = pi2 * i.to_f64() / n_t.to_f64()
+        let cx = std.f64.cos(a)
+        let sz = -std.f64.sin(a)
+        let r_c = root_r + tooth_h * 0.52
+        append_rot_box_y(mut tris, math.DVec3.new(cx * r_c, 0.0, sz * r_c), math.DVec3.new(tooth_h * 0.48, half_w * 0.96, tooth_w * 0.5), a)
+    }
+    let (bmin, bmax) = compute_bounds(tris.view_of())
+    encode_binary_stl(StlMesh { name: "spur_gear", triangles: tris, aabb_min: bmin, aabb_max: bmax })
+}
+
+/// Generates a watertight procedural gusseted L-bracket STL (strictly disjoint base, web, and ribs).
+pub fn make_lbracket_stl_bytes(width: f64, height: f64, depth: f64, thick: f64) -> Vec<u8> {
+    let tris: Vec<StlTriangle> = []
+    let t = std.f64.max(thick, 0.008)
+    // Horizontal base plate
+    append_box_tris(mut tris, math.DVec3.new(0.0, -height * 0.5 + t * 0.5, 0.0), math.DVec3.new(width * 0.5, t * 0.5, depth * 0.5))
+    // Vertical back wall sitting strictly above base plate
+    let wall_h = std.f64.max(height - t, 0.01)
+    append_box_tris(mut tris, math.DVec3.new(0.0, -height * 0.5 + t + wall_h * 0.5 + 0.0005, -depth * 0.5 + t * 0.5), math.DVec3.new(width * 0.5, wall_h * 0.5, t * 0.5))
+    // Two side stiffening ribs sitting strictly between base and wall
+    let rib_d = std.f64.max(depth - t - 0.002, 0.01)
+    let rib_h = wall_h * 0.55
+    let sx: [f64; 2] = [-1.0, 1.0]
+    for si in 0..2u64 {
+        let rx = sx[si] * (width * 0.5 - t * 0.55)
+        append_box_tris(mut tris, math.DVec3.new(rx, -height * 0.5 + t + rib_h * 0.5 + 0.0005, -depth * 0.5 + t + rib_d * 0.5 + 0.0005), math.DVec3.new(t * 0.45, rib_h * 0.5, rib_d * 0.48))
+    }
+    let (bmin, bmax) = compute_bounds(tris.view_of())
+    encode_binary_stl(StlMesh { name: "l_bracket", triangles: tris, aabb_min: bmin, aabb_max: bmax })
+}
+
+/// Generates a watertight procedural extruded finned heatsink STL (ideal for thermal/PCB tests).
+pub fn make_heatsink_stl_bytes(length: f64, width: f64, total_h: f64, fins: u32) -> Vec<u8> {
+    let tris: Vec<StlTriangle> = []
+    let n_f = if fins < 3u32 { 3u32 } else if fins > 12u32 { 12u32 } else { fins }
+    let base_t = total_h * 0.24
+    append_box_tris(mut tris, math.DVec3.new(0.0, -total_h * 0.5 + base_t * 0.5, 0.0), math.DVec3.new(length * 0.5, base_t * 0.5, width * 0.5))
+    let fin_h = total_h - base_t - 0.0005
+    let pitch = width / n_f.to_f64()
+    let fin_t = pitch * 0.36
+    for i in 0..n_f {
+        let fz = -width * 0.5 + pitch * (i.to_f64() + 0.5)
+        append_box_tris(mut tris, math.DVec3.new(0.0, -total_h * 0.5 + base_t + fin_h * 0.5 + 0.0005, fz), math.DVec3.new(length * 0.5, fin_h * 0.5, fin_t * 0.5))
+    }
+    let (bmin, bmax) = compute_bounds(tris.view_of())
+    encode_binary_stl(StlMesh { name: "heatsink", triangles: tris, aabb_min: bmin, aabb_max: bmax })
+}
+
+/// Generates a watertight trapezoidal masonry arch voussoir / keystone STL.
+pub fn make_arch_voussoir_stl_bytes(top_w: f64, bot_w: f64, height: f64, depth: f64) -> Vec<u8> {
+    let tris: Vec<StlTriangle> = []
+    let yt = height * 0.5
+    let yb = -height * 0.5
+    let zf = depth * 0.5
+    let zr = -depth * 0.5
+    let p0 = math.DVec3.new(-bot_w * 0.5, yb, zf)
+    let p1 = math.DVec3.new(bot_w * 0.5, yb, zf)
+    let p2 = math.DVec3.new(top_w * 0.5, yt, zf)
+    let p3 = math.DVec3.new(-top_w * 0.5, yt, zf)
+    let q0 = math.DVec3.new(-bot_w * 0.5, yb, zr)
+    let q1 = math.DVec3.new(bot_w * 0.5, yb, zr)
+    let q2 = math.DVec3.new(top_w * 0.5, yt, zr)
+    let q3 = math.DVec3.new(-top_w * 0.5, yt, zr)
+    push_quad(mut tris, p0, p1, p2, p3)
+    push_quad(mut tris, q1, q0, q3, q2)
+    push_quad(mut tris, p1, q1, q2, p2)
+    push_quad(mut tris, q0, p0, p3, q3)
+    push_quad(mut tris, p3, p2, q2, q3)
+    push_quad(mut tris, q0, q1, p1, p0)
+    let (bmin, bmax) = compute_bounds(tris.view_of())
+    encode_binary_stl(StlMesh { name: "arch_voussoir", triangles: tris, aabb_min: bmin, aabb_max: bmax })
+}
+
+/// Generates a watertight flanged wheel / pulley STL (axis along Y).
+pub fn make_flanged_wheel_stl_bytes(radius: f64, width: f64) -> Vec<u8> {
+    let tris: Vec<StlTriangle> = []
+    let flange_t = width * 0.16
+    let inner_h = width * 0.34
+    append_cyl_y(mut tris, math.DVec3.ZERO, radius * 0.86, inner_h, 24u32)
+    append_cyl_y(mut tris, math.DVec3.new(0.0, inner_h + flange_t * 0.52, 0.0), radius, flange_t * 0.5, 24u32)
+    append_cyl_y(mut tris, math.DVec3.new(0.0, -(inner_h + flange_t * 0.52), 0.0), radius, flange_t * 0.5, 24u32)
+    let (bmin, bmax) = compute_bounds(tris.view_of())
+    encode_binary_stl(StlMesh { name: "flanged_wheel", triangles: tris, aabb_min: bmin, aabb_max: bmax })
+}
+
+/// Generates a watertight right-triangular structural gusset plate STL with chamfered flange ribs.
+pub fn make_gusset_plate_stl_bytes(width: f64, height: f64, thick: f64) -> Vec<u8> {
+    let tris: Vec<StlTriangle> = []
+    let hw = width * 0.5
+    let hh = height * 0.5
+    let zf = thick * 0.5
+    let zr = -thick * 0.5
+    let lip_w = width * 0.18
+    let lip_h = height * 0.18
+    // 5-point clipped right triangle profile (flat base + vertical leg + corner chamfer)
+    let f0 = math.DVec3.new(-hw, -hh, zf)
+    let f1 = math.DVec3.new(hw, -hh, zf)
+    let f2 = math.DVec3.new(hw, -hh + lip_h, zf)
+    let f3 = math.DVec3.new(-hw + lip_w, hh, zf)
+    let f4 = math.DVec3.new(-hw, hh, zf)
+    let r0 = math.DVec3.new(-hw, -hh, zr)
+    let r1 = math.DVec3.new(hw, -hh, zr)
+    let r2 = math.DVec3.new(hw, -hh + lip_h, zr)
+    let r3 = math.DVec3.new(-hw + lip_w, hh, zr)
+    let r4 = math.DVec3.new(-hw, hh, zr)
+    // Front & back faces (fan from f0 / r0)
+    push_tri(mut tris, f0, f1, f2)
+    push_tri(mut tris, f0, f2, f3)
+    push_tri(mut tris, f0, f3, f4)
+    push_tri(mut tris, r0, r2, r1)
+    push_tri(mut tris, r0, r3, r2)
+    push_tri(mut tris, r0, r4, r3)
+    // Perimeter walls
+    push_quad(mut tris, f0, r0, r1, f1)
+    push_quad(mut tris, f1, r1, r2, f2)
+    push_quad(mut tris, f2, r2, r3, f3)
+    push_quad(mut tris, f3, r3, r4, f4)
+    push_quad(mut tris, f4, r4, r0, f0)
+    let (bmin, bmax) = compute_bounds(tris.view_of())
+    encode_binary_stl(StlMesh { name: "gusset_plate", triangles: tris, aabb_min: bmin, aabb_max: bmax })
 }

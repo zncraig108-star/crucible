@@ -195,14 +195,20 @@ pub fn is_valid_props(p: MaterialProps) -> bool {
     if !(p.density > 0.0) || !std.f64.is_finite(p.density) { return false }
     if !(p.youngs_modulus >= 0.0) || !std.f64.is_finite(p.youngs_modulus) { return false }
     if !(p.poisson_ratio >= 0.0 && p.poisson_ratio < 0.5) { return false }
+    if !(p.yield_tensile >= 0.0) || !std.f64.is_finite(p.yield_tensile) { return false }
     if !(p.ultimate_tensile >= 0.0 && p.ultimate_compressive >= 0.0 && p.shear_strength >= 0.0) { return false }
+    if !(p.fracture_toughness >= 0.0) || !std.f64.is_finite(p.fracture_toughness) { return false }
     if !(p.thermal_conductivity > 0.0 && p.specific_heat > 0.0) { return false }
     if !(p.softening_point_k > 0.0 && p.melting_point_k >= p.softening_point_k) { return false }
-    if !(p.resistivity_20c > 0.0 && p.dielectric_strength >= 0.0) { return false }
+    if !(p.latent_heat >= 0.0 && p.burn_energy >= 0.0 && p.detonation_energy >= 0.0) { return false }
+    if !(p.resistivity_20c > 0.0 && p.dielectric_strength >= 0.0 && p.relative_permittivity >= 1.0) { return false }
     if !(p.static_friction >= 0.0 && p.dynamic_friction >= 0.0) { return false }
     if !(p.restitution >= 0.0 && p.restitution <= 1.0) { return false }
     if !(p.emissivity >= 0.0 && p.emissivity <= 1.0) { return false }
-    if !(p.pattern_scale_m > 0.0) { return false }
+    if !(p.pattern_scale_m > 0.0) || !std.f64.is_finite(p.pattern_scale_m.to_f64()) { return false }
+    if !std.f64.is_finite(p.albedo_r.to_f64()) || !std.f64.is_finite(p.albedo_g.to_f64()) || !std.f64.is_finite(p.albedo_b.to_f64()) { return false }
+    if !(p.metallic >= 0.0 && p.metallic <= 1.0 && p.roughness >= 0.0 && p.roughness <= 1.0 && p.clearcoat >= 0.0 && p.clearcoat <= 1.0) { return false }
+    if !(p.anisotropy >= 0.0 && p.anisotropy <= 1.0) { return false }
     true
 }
 
@@ -223,6 +229,15 @@ pub fn MaterialRegistry.get_props(r: MaterialRegistry, id: u32) -> Option<Materi
     let idx = id.to_u64()
     if idx < r.items.len() {
         .Some(r.items[idx].props)
+    } else {
+        .None
+    }
+}
+
+pub fn MaterialRegistry.get_by_id(r: MaterialRegistry, id: u32) -> Option<PhysicalMaterial> {
+    let idx = id.to_u64()
+    if idx < r.items.len() {
+        .Some(r.items[idx].clone())
     } else {
         .None
     }

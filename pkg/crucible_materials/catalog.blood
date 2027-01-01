@@ -297,7 +297,7 @@ priv fn fluid_or_cell(
         detonation_velocity: 0.0
         detonation_energy: det_e_mj * 1.0e6
         cj_pressure: 0.0
-        impact_sensitivity_j: if det_e_mj > 0.0 { 18.0 } else { 0.0 }
+        impact_sensitivity_j: 0.0
         is_high_explosive: false
         albedo_r: r, albedo_g: g, albedo_b: b
         metallic: met, roughness: rough, clearcoat: 0.2, anisotropy: 0.0

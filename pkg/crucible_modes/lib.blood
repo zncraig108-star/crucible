@@ -131,6 +131,7 @@ pub struct BlueprintDoc {
 /// Unified coupled multi-physics simulation session tying together all 6 simulation layers.
 pub struct CrucibleSession {
     pub mode: GameMode
+    pub scene_gen: u64
     pub reg: crucible_materials.MaterialRegistry
     pub physics: crucible_physics.PhysicsWorld
     pub thermo: crucible_thermo.ThermoField
@@ -147,6 +148,18 @@ pub struct CrucibleSession {
     pub selected_material_id: u32
     pub drone_body_id: i32
     pub payload_body_id: i32
+    pub led_body_id: i32
+    pub heater_body_id: i32
+    pub heater_enabled: bool
+    pub trebuchet_arm_id: i32
+    pub trebuchet_boulder_id: i32
+    pub trebuchet_fired: bool
+    pub strike_mission_active: bool
+    pub strike_mission_t: f64
+    pub truck_body_id: i32
+    pub truck_drive_on: bool
+    pub bunker_first_id: i32
+    pub bunker_last_id: i32
     pub circuit_tick_substeps: u32
     pub step_count: u64
 }
@@ -155,6 +168,83 @@ pub struct CrucibleSession {
 pub fn CrucibleSession.set_gravity(mut s: CrucibleSession, g: GravityPreset) {
     s.gravity_preset = g
     s.physics.config.gravity = g.vec()
+}
+
+/// Fires the Citadel Siege counterweight trebuchet, launching a granite boulder on a high ballistic arc.
+pub fn CrucibleSession.fire_trebuchet(mut s: CrucibleSession) {
+    if s.trebuchet_fired { return }
+    s.trebuchet_fired = true
+    if s.trebuchet_arm_id >= 0i32 {
+        let ai = s.trebuchet_arm_id.to_u64()
+        if ai < s.physics.bodies.len() {
+            s.physics.wake_body(s.trebuchet_arm_id.to_u32())
+            s.physics.bodies[ai].ang_vel = math.DVec3.new(0.0, 0.0, -3.2)
+        }
+    }
+    let boulder: u32 = if s.trebuchet_boulder_id >= 0i32 && s.trebuchet_boulder_id.to_u64() < s.physics.bodies.len() {
+        let bid = s.trebuchet_boulder_id.to_u32()
+        let bi = bid.to_u64()
+        let m = std.f64.max(s.physics.bodies[bi].mass, 1.0)
+        let inert = s.physics.bodies[bi].inertia_local
+        s.physics.bodies[bi].is_static = false
+        s.physics.bodies[bi].inv_mass = 1.0 / m
+        s.physics.bodies[bi].inv_inertia_local = math.DVec3.new(
+            1.0 / std.f64.max(inert.x, 1.0e-9),
+            1.0 / std.f64.max(inert.y, 1.0e-9),
+            1.0 / std.f64.max(inert.z, 1.0e-9),
+        )
+        s.physics.bodies[bi].sleeping = false
+        s.physics.bodies[bi].sleep_timer = 0.0
+        s.physics.bodies[bi].pos = math.DVec3.new(-1.85, 3.25, 0.0)
+        bid
+    } else {
+        s.physics.spawn_body(
+            "siege_boulder",
+            crucible_materials.MAT_GRANITE,
+            .Sphere { radius: 0.44 },
+            math.DVec3.new(-1.85, 3.25, 0.0),
+            math.DQuat.IDENTITY,
+            false,
+            s.reg
+        )
+    }
+    s.trebuchet_boulder_id = boulder.to_i32()
+    s.physics.bodies[boulder.to_u64()].vel = math.DVec3.new(12.2, 0.6, 0.0)
+    s.physics.bodies[boulder.to_u64()].ang_vel = math.DVec3.new(0.0, 0.0, -2.5)
+}
+
+/// Starts the automated Blast Range drone strike mission (takeoff -> cruise to bunker -> arm -> detonate).
+pub fn CrucibleSession.launch_strike_mission(mut s: CrucibleSession) {
+    s.rc.armed = true
+    s.rc.altitude_hold = true
+    s.rc.pos_hold = true
+    s.rc.target_altitude_m = 1.15
+    s.rc.target_x_m = 1.45
+    s.rc.target_z_m = 0.0
+    s.strike_mission_active = true
+    s.strike_mission_t = 0.0
+}
+
+/// Toggles active Joule/induction heating on the scene's heater body.
+pub fn CrucibleSession.toggle_heater(mut s: CrucibleSession) {
+    s.heater_enabled = !s.heater_enabled
+}
+
+/// Injects localized blowtorch heat into `body_id` (used by the interactive Heat Torch 3D tool).
+pub fn CrucibleSession.apply_torch(mut s: CrucibleSession, body_id: u32, dt: f64) {
+    if body_id.to_u64() >= s.physics.bodies.len() { return }
+    let power_w = 2.2e5
+    s.thermo.inject_heat(body_id, -1i32, power_w)
+    let pos = s.physics.bodies[body_id.to_u64()].pos
+    s.aero.emit_particle(crucible_aero_blast.SimParticle {
+        pos: pos.add(math.DVec3.new(0.0, 0.18, 0.0))
+        vel: math.DVec3.new(0.4, 2.2 + dt * 5.0, -0.3)
+        size_m: 0.12
+        age_s: 0.0
+        max_age_s: 0.35
+        kind: crucible_aero_blast.PARTICLE_FIREBALL
+        temp_k: 2100.0
+    })
 }
 
 /// Imports binary or ASCII STL bytes live with chosen physical material, exact inertia,
@@ -181,11 +271,55 @@ pub fn CrucibleSession.import_stl_bytes(
     .Ok(bid)
 }
 
-/// Advances the full coupled multi-physics simulation by `real_dt` seconds (scaled by `time_scale`).
-pub fn CrucibleSession.step(mut s: CrucibleSession, real_dt: f64) {
-    if s.paused || !(real_dt > 0.0) { return }
-    let clamped_scale = if s.time_scale < 0.0001 { 0.0001 } else if s.time_scale > 2.0 { 2.0 } else { s.time_scale }
-    let dt = std.f64.min(real_dt * clamped_scale, 0.025)
+priv fn step_subchunk(mut s: CrucibleSession, dt: f64) {
+    // 0. Mode-specific animated actuators (heaters, strike autopilot, bridge vehicle cruise)
+    if s.heater_enabled && s.heater_body_id >= 0i32 {
+        let hbi = s.heater_body_id.to_u64()
+        if hbi < s.physics.bodies.len() && s.physics.bodies[hbi].alive {
+            let target_t = if s.mode is .MaterialsBench { 1550.0 } else { 1150.0 }
+            if s.physics.bodies[hbi].temp_k < target_t {
+                s.thermo.inject_heat(s.heater_body_id.to_u32(), -1i32, 3.8e5)
+            }
+        }
+    }
+    if s.strike_mission_active && s.has_fc && s.drone_body_id >= 0i32 {
+        s.strike_mission_t += dt
+        let di = s.drone_body_id.to_u64()
+        if di < s.physics.bodies.len() && s.physics.bodies[di].alive {
+            let dx = std.f64.abs(s.physics.bodies[di].pos.x - s.rc.target_x_m)
+            if dx < 0.55 && s.strike_mission_t > 0.6 && s.payload_body_id >= 0i32 {
+                s.rc.detonate_trigger = true
+                s.strike_mission_active = false
+            }
+        }
+    }
+    if s.truck_drive_on && s.truck_body_id >= 0i32 {
+        let ti = s.truck_body_id.to_u64()
+        if ti < s.physics.bodies.len() && s.physics.bodies[ti].alive {
+            if s.physics.bodies[ti].pos.x < 4.5 {
+                if s.physics.bodies[ti].vel.x < 2.1 {
+                    s.physics.wake_body(s.truck_body_id.to_u32())
+                    s.physics.bodies[ti].force = s.physics.bodies[ti].force.add(math.DVec3.new(s.physics.bodies[ti].mass * 2.2, 0.0, 0.0))
+                }
+                for ji in 0..s.physics.joints.len() {
+                    if s.physics.joints[ji].body_a == s.truck_body_id.to_u32() {
+                        if s.physics.joints[ji].kind is .HingeAxle { axis_local, damping, break_force_n, .. } {
+                            s.physics.joints[ji].kind = .HingeAxle { axis_local, motor_torque_nm: -240.0, damping, break_force_n }
+                        }
+                    }
+                }
+            } else {
+                s.truck_drive_on = false
+                for ji in 0..s.physics.joints.len() {
+                    if s.physics.joints[ji].body_a == s.truck_body_id.to_u32() {
+                        if s.physics.joints[ji].kind is .HingeAxle { axis_local, damping, break_force_n, .. } {
+                            s.physics.joints[ji].kind = .HingeAxle { axis_local, motor_torque_nm: 0.0, damping, break_force_n }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Flight Controller (PID or sandboxed pkg/lua MCU firmware) -> ESC PWM & MOSFET firing gate
     if s.has_fc {
@@ -220,6 +354,77 @@ pub fn CrucibleSession.step(mut s: CrucibleSession, real_dt: f64) {
     // 6. 6-DOF Rigid-Body, Contact, Structural Joint Stress & Fracture Solver
     s.physics.step(dt, s.reg)
 
+    // 7. Siege boulder kinetic impact fracture + masonry dust/sparks VFX
+    if s.mode is .CitadelSiege && s.trebuchet_fired && s.trebuchet_boulder_id >= 0i32 {
+        let bid = s.trebuchet_boulder_id.to_u32()
+        let hit_targets: Vec<u32> = []
+        let hit_pts: Vec<math.DVec3> = []
+        for ci in 0..s.physics.contacts.len() {
+            let ev = s.physics.contacts[ci]
+            if ev.body_b == crucible_physics.GROUND_BODY_ID { continue }
+            if ev.impact_energy_j < 450.0 { continue }
+            if ev.body_a == bid {
+                hit_targets.push(ev.body_b)
+                hit_pts.push(ev.point)
+            } else if ev.body_b == bid {
+                hit_targets.push(ev.body_a)
+                hit_pts.push(ev.point)
+            }
+        }
+        for hi in 0..hit_targets.len() {
+            let tid = hit_targets[hi]
+            let ti = tid.to_u64()
+            if ti < s.physics.bodies.len() && s.physics.bodies[ti].alive && !s.physics.bodies[ti].is_static && s.physics.bodies[ti].fracture_gen == 0u32 {
+                let hp = hit_pts[hi]
+                let _ = s.physics.fracture_body(tid, math.DVec3.new(1.0, 0.25, 0.0), 3.6, s.reg)
+                for p_k in 0..8u64 {
+                    let sgn = if (p_k % 2) == 0 { 1.0 } else { -1.0 }
+                    s.aero.emit_particle(crucible_aero_blast.SimParticle {
+                        pos: hp.add(math.DVec3.new(0.0, 0.1 * p_k.to_f64() * 0.25, sgn * 0.12))
+                        vel: math.DVec3.new(2.2 + 0.5 * p_k.to_f64(), 1.8 + 0.4 * p_k.to_f64(), sgn * (0.8 + 0.3 * p_k.to_f64()))
+                        size_m: 0.34
+                        age_s: 0.0
+                        max_age_s: 1.8
+                        kind: crucible_aero_blast.PARTICLE_SMOKE
+                        temp_k: 340.0
+                    })
+                }
+                for p_k in 0..6u64 {
+                    let sgn = if (p_k % 2) == 0 { 1.0 } else { -1.0 }
+                    s.aero.emit_particle(crucible_aero_blast.SimParticle {
+                        pos: hp
+                        vel: math.DVec3.new(-2.0 + 1.2 * p_k.to_f64(), 2.8 + 0.6 * p_k.to_f64(), sgn * 2.4)
+                        size_m: 0.06
+                        age_s: 0.0
+                        max_age_s: 0.55
+                        kind: crucible_aero_blast.PARTICLE_SPARK
+                        temp_k: 2100.0
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Advances the full coupled multi-physics simulation by `real_dt` seconds (scaled by `time_scale`,
+/// accurately substepped in <= 1/60 s chunks up to 4 substeps so 2x runs at true 2x speed).
+pub fn CrucibleSession.step(mut s: CrucibleSession, real_dt: f64) {
+    if s.paused || !(real_dt > 0.0) { return }
+    let clamped_scale = if s.time_scale < 0.0001 { 0.0001 } else if s.time_scale > 2.0 { 2.0 } else { s.time_scale }
+    let total_dt = std.f64.min(real_dt * clamped_scale, 0.06667)
+    let max_chunk: f64 = 1.0 / 60.0
+    let n_chunks = if total_dt <= max_chunk { 1u32 } else {
+        let raw = std.f64.ceil(total_dt / max_chunk).to_u32()
+        if raw > 4u32 { 4u32 } else { raw }
+    }
+    let chunk_dt = total_dt / n_chunks.to_f64()
+
+    // Clear per-frame igniter event list ONCE before circuit sub-steps so UI/logs never drop fired events
+    s.circuits.igniter_fired_bodies.clear()
+    for _ in 0..n_chunks {
+        step_subchunk(mut s, chunk_dt)
+    }
+
     s.step_count += 1
     evaluate_challenge(mut s)
 }
@@ -230,7 +435,8 @@ priv fn evaluate_challenge(mut s: CrucibleSession) {
         .OpenCrucible => {
             let alive: u64 = 0
             for i in 0..s.physics.bodies.len() { if s.physics.bodies[i].alive { alive += 1 } }
-            s.challenge.progress_pct = 100.0
+            s.challenge.completed = false
+            s.challenge.progress_pct = 0.0
             s.challenge.status_line = "Active bodies: ${alive} | Joints: ${s.physics.joints.len()} | Power: ${s.circuits.total_power_w.to_i64()} W"
         }
         .CircuitFoundry => {
@@ -274,16 +480,31 @@ priv fn evaluate_challenge(mut s: CrucibleSession) {
             s.challenge.status_line = "Altitude: ${(alt * 100.0).to_i64()} cm | Armed: ${s.rc.armed} | Power: ${s.circuits.total_power_w.to_i64()} W"
         }
         .BlastRange => {
-            if s.aero.total_detonations > 0 && s.physics.total_fractures > 0 {
+            let bunker_fractures: u64 = 0
+            if s.bunker_first_id >= 0i32 && s.bunker_last_id >= s.bunker_first_id && s.physics.bodies.len() > 0 {
+                let first = s.bunker_first_id.to_u64()
+                let max_idx = s.physics.bodies.len() - 1
+                let last_raw = s.bunker_last_id.to_u64()
+                let last = if last_raw < max_idx { last_raw } else { max_idx }
+                for bi in first..(last + 1) {
+                    if !s.physics.bodies[bi].alive {
+                        bunker_fractures += 1
+                    }
+                }
+            }
+            if s.aero.total_detonations > 0 && bunker_fractures >= 2 {
                 s.challenge.completed = true
                 s.challenge.progress_pct = 100.0
-                s.challenge.status_line = "Target breached! Detonations: ${s.aero.total_detonations} | Fractures: ${s.physics.total_fractures}"
+                s.challenge.status_line = "Target breached! Detonations: ${s.aero.total_detonations} | Bunker breached: ${bunker_fractures}"
+            } else if s.aero.total_detonations > 0 {
+                s.challenge.progress_pct = 75.0
+                s.challenge.status_line = "Detonated! Bunker damaged: ${bunker_fractures}/2 blocks"
             } else {
                 let alt = if s.drone_body_id >= 0i32 && s.drone_body_id.to_u64() < s.physics.bodies.len() {
                     s.physics.bodies[s.drone_body_id.to_u64()].pos.y
                 } else { 0.0 }
                 s.challenge.progress_pct = if s.rc.armed { 50.0 } else { 15.0 }
-                s.challenge.status_line = "Drone alt: ${(alt * 100.0).to_i64()} cm | Armed: ${s.rc.armed} | Detonations: ${s.aero.total_detonations}"
+                s.challenge.status_line = "Drone alt: ${(alt * 100.0).to_i64()} cm | Armed: ${s.rc.armed} | Bunker intact"
             }
         }
         .MaterialsBench => {

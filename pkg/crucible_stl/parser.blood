@@ -31,14 +31,24 @@ pub fn f64_to_ieee754_f32_bits(val: f64) -> u32 {
     let exp_biased = (e_i + 127).to_u32()
     if m >= 8388608u64 {
         let next_exp = exp_biased + 1u32
+        if next_exp >= 255u32 {
+            return sign | (254u32 << 23u32) | 8388607u32
+        }
         return sign | (next_exp << 23u32)
     }
     sign | (exp_biased << 23u32) | (m.to_u32() & 8388607u32)
 }
 
-priv fn read_f32_le(bytes: [u8], at: u64) -> f64 {
+priv const MAX_STL_TRIANGLES: u64 = 250_000u64
+
+priv fn read_f32_le_checked(bytes: [u8], at: u64) -> Option<f64> {
     let bits = std.bytes.load_u32_le(bytes, at)
-    ieee754_f32_bits_to_f64(bits)
+    let exp = (bits >> 23u32) & 255u32
+    if exp == 255u32 {
+        return .None
+    }
+    let val = ieee754_f32_bits_to_f64(bits)
+    if std.f64.is_finite(val) { .Some(val) } else { .None }
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {
@@ -63,7 +73,40 @@ priv fn split_ascii_tokens(bytes: [u8]) -> Vec<str> {
 }
 
 priv fn parse_f64_tok(tok: str) -> Option<f64> {
-    (try std.num.parse_f64(tok)).ok()
+    match (try std.num.parse_f64(tok)).ok() {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn starts_with_solid_ascii(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    let n = bytes.len()
+    if n >= 3 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 {
+        i = 3
+    }
+    while i < n && is_ascii_ws(bytes[i]) { i += 1 }
+    if i + 5 > n { return false }
+    ascii_lower_byte(bytes[i]) == 's'
+        && ascii_lower_byte(bytes[i + 1]) == 'o'
+        && ascii_lower_byte(bytes[i + 2]) == 'l'
+        && ascii_lower_byte(bytes[i + 3]) == 'i'
+        && ascii_lower_byte(bytes[i + 4]) == 'd'
+        && (i + 5 == n || is_ascii_ws(bytes[i + 5]))
+}
+
+priv fn eq_ascii_ci(a: str, lower_b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = lower_b
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        if ascii_lower_byte(ab[i]) != bb[i] { return false }
+    }
+    true
 }
 
 /// Auto-detects Binary vs ASCII STL and parses all facets scaled by `scale_to_m`.
@@ -77,8 +120,19 @@ pub fn parse_stl(bytes: [u8], scale_to_m: f64) -> Result<StlMesh, str> {
     // Check exact binary STL length first (handles binary STLs whose 80-byte header begins with "solid")
     if bytes.len() >= 84 {
         let tri_count = std.bytes.load_u32_le(bytes, 80u64).to_u64()
-        if tri_count > 0 && tri_count <= 2_000_000 && 84 + tri_count * 50 == bytes.len() {
+        let expected = 84 + tri_count * 50
+        if tri_count > MAX_STL_TRIANGLES && !starts_with_solid_ascii(bytes) {
+            return .Err("STL triangle count exceeds 250000 limit")
+        }
+        if tri_count > 0 && tri_count <= MAX_STL_TRIANGLES && expected == bytes.len() {
             return parse_binary_stl(bytes, tri_count, scale_to_m)
+        }
+        // Tolerate trailing padding bytes in real CAD binary STLs when payload is not ASCII "solid"
+        if tri_count > 0 && tri_count <= MAX_STL_TRIANGLES && expected < bytes.len() && !starts_with_solid_ascii(bytes) {
+            return parse_binary_stl(bytes, tri_count, scale_to_m)
+        }
+        if tri_count > 0 && expected > bytes.len() && !starts_with_solid_ascii(bytes) {
+            return .Err("truncated binary STL")
         }
     }
     parse_ascii_stl(bytes, scale_to_m)
@@ -88,24 +142,21 @@ priv fn parse_binary_stl(bytes: [u8], tri_count: u64, scale: f64) -> Result<StlM
     let tris: Vec<StlTriangle> = Vec.with_capacity<StlTriangle>(tri_count)
     for i in 0..tri_count {
         let base = 84 + i * 50
-        let nx = read_f32_le(bytes, base)
-        let ny = read_f32_le(bytes, base + 4)
-        let nz = read_f32_le(bytes, base + 8)
-        let v0 = math.DVec3.new(
-            read_f32_le(bytes, base + 12) * scale,
-            read_f32_le(bytes, base + 16) * scale,
-            read_f32_le(bytes, base + 20) * scale,
-        )
-        let v1 = math.DVec3.new(
-            read_f32_le(bytes, base + 24) * scale,
-            read_f32_le(bytes, base + 28) * scale,
-            read_f32_le(bytes, base + 32) * scale,
-        )
-        let v2 = math.DVec3.new(
-            read_f32_le(bytes, base + 36) * scale,
-            read_f32_le(bytes, base + 40) * scale,
-            read_f32_le(bytes, base + 44) * scale,
-        )
+        let .Some(nx) = read_f32_le_checked(bytes, base) else { return .Err("non-finite binary STL normal") }
+        let .Some(ny) = read_f32_le_checked(bytes, base + 4) else { return .Err("non-finite binary STL normal") }
+        let .Some(nz) = read_f32_le_checked(bytes, base + 8) else { return .Err("non-finite binary STL normal") }
+        let .Some(x0) = read_f32_le_checked(bytes, base + 12) else { return .Err("non-finite binary STL vertex") }
+        let .Some(y0) = read_f32_le_checked(bytes, base + 16) else { return .Err("non-finite binary STL vertex") }
+        let .Some(z0) = read_f32_le_checked(bytes, base + 20) else { return .Err("non-finite binary STL vertex") }
+        let .Some(x1) = read_f32_le_checked(bytes, base + 24) else { return .Err("non-finite binary STL vertex") }
+        let .Some(y1) = read_f32_le_checked(bytes, base + 28) else { return .Err("non-finite binary STL vertex") }
+        let .Some(z1) = read_f32_le_checked(bytes, base + 32) else { return .Err("non-finite binary STL vertex") }
+        let .Some(x2) = read_f32_le_checked(bytes, base + 36) else { return .Err("non-finite binary STL vertex") }
+        let .Some(y2) = read_f32_le_checked(bytes, base + 40) else { return .Err("non-finite binary STL vertex") }
+        let .Some(z2) = read_f32_le_checked(bytes, base + 44) else { return .Err("non-finite binary STL vertex") }
+        let v0 = math.DVec3.new(x0 * scale, y0 * scale, z0 * scale)
+        let v1 = math.DVec3.new(x1 * scale, y1 * scale, z1 * scale)
+        let v2 = math.DVec3.new(x2 * scale, y2 * scale, z2 * scale)
         let raw_n = math.DVec3.new(nx, ny, nz)
         let normal = if raw_n.dot(raw_n) > 1.0e-12 {
             raw_n.normalize_or_zero()
@@ -119,11 +170,12 @@ priv fn parse_binary_stl(bytes: [u8], tri_count: u64, scale: f64) -> Result<StlM
 }
 
 priv fn parse_ascii_stl(bytes: [u8], scale: f64) -> Result<StlMesh, str> {
-    let toks = split_ascii_tokens(bytes)
-    if toks.len() < 5 || toks[0] != "solid" {
+    let start_off: u64 = if bytes.len() >= 3 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 { 3u64 } else { 0u64 }
+    let toks = split_ascii_tokens(bytes[start_off..bytes.len()])
+    if toks.len() < 5 || !eq_ascii_ci(toks[0], "solid") {
         return .Err("not a valid binary or ASCII STL")
     }
-    let name = if toks[1] != "facet" && toks[1] != "endsolid" { toks[1].clone() } else { "ascii_stl" }
+    let name = if !eq_ascii_ci(toks[1], "facet") && !eq_ascii_ci(toks[1], "endsolid") { toks[1].clone() } else { "ascii_stl" }
     let tris: Vec<StlTriangle> = []
     let i: u64 = 1
     let cur_n = math.DVec3.Y
@@ -131,18 +183,21 @@ priv fn parse_ascii_stl(bytes: [u8], scale: f64) -> Result<StlMesh, str> {
 
     while i < toks.len() {
         let t = toks[i]
-        if t == "normal" && i + 3 < toks.len() {
-            let .Some(nx) = parse_f64_tok(toks[i + 1]) else { return .Err("bad normal x") }
-            let .Some(ny) = parse_f64_tok(toks[i + 2]) else { return .Err("bad normal y") }
-            let .Some(nz) = parse_f64_tok(toks[i + 3]) else { return .Err("bad normal z") }
+        if eq_ascii_ci(t, "normal") && i + 3 < toks.len() {
+            let .Some(nx) = parse_f64_tok(toks[i + 1]) else { return .Err("bad or non-finite normal x") }
+            let .Some(ny) = parse_f64_tok(toks[i + 2]) else { return .Err("bad or non-finite normal y") }
+            let .Some(nz) = parse_f64_tok(toks[i + 3]) else { return .Err("bad or non-finite normal z") }
             cur_n = math.DVec3.new(nx, ny, nz)
             i += 4
-        } else if t == "vertex" && i + 3 < toks.len() {
-            let .Some(vx) = parse_f64_tok(toks[i + 1]) else { return .Err("bad vertex x") }
-            let .Some(vy) = parse_f64_tok(toks[i + 2]) else { return .Err("bad vertex y") }
-            let .Some(vz) = parse_f64_tok(toks[i + 3]) else { return .Err("bad vertex z") }
+        } else if eq_ascii_ci(t, "vertex") && i + 3 < toks.len() {
+            let .Some(vx) = parse_f64_tok(toks[i + 1]) else { return .Err("bad or non-finite vertex x") }
+            let .Some(vy) = parse_f64_tok(toks[i + 2]) else { return .Err("bad or non-finite vertex y") }
+            let .Some(vz) = parse_f64_tok(toks[i + 3]) else { return .Err("bad or non-finite vertex z") }
             verts.push(math.DVec3.new(vx * scale, vy * scale, vz * scale))
             if verts.len() == 3 {
+                if tris.len() >= MAX_STL_TRIANGLES {
+                    return .Err("ASCII STL triangle count exceeds 250000 limit")
+                }
                 let v0 = verts[0]
                 let v1 = verts[1]
                 let v2 = verts[2]
@@ -160,6 +215,9 @@ priv fn parse_ascii_stl(bytes: [u8], scale: f64) -> Result<StlMesh, str> {
         }
     }
 
+    if verts.len() != 0 {
+        return .Err("ASCII STL contained truncated facet")
+    }
     if tris.len() == 0 {
         return .Err("ASCII STL contained no triangles")
     }

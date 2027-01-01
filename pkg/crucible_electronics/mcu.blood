@@ -12,26 +12,35 @@ pub struct RcInput {
     pub armed: bool = false
     pub detonate_trigger: bool = false
     pub altitude_hold: bool = true
-    pub target_altitude_m: f64 = 3.0
+    pub target_altitude_m: f64 = 2.0
+    pub pos_hold: bool = true
+    pub target_x_m: f64 = 0.0
+    pub target_z_m: f64 = 0.0
 }
 
 /// Live-tunable Flight Controller PID gains (zero-restart).
 @derive(Copy)
 pub struct PidGains {
-    pub roll_kp: f64 = 0.35
-    pub roll_kd: f64 = 0.12
-    pub pitch_kp: f64 = 0.35
-    pub pitch_kd: f64 = 0.12
+    pub roll_kp: f64 = 0.42
+    pub roll_kd: f64 = 0.16
+    pub pitch_kp: f64 = 0.42
+    pub pitch_kd: f64 = 0.16
     pub yaw_kp: f64 = 0.25
-    pub alt_kp: f64 = 0.45
+    pub alt_kp: f64 = 0.34
     pub alt_ki: f64 = 0.08
-    pub alt_kd: f64 = 0.32
-    pub hover_throttle: f64 = 0.56
+    pub alt_kd: f64 = 0.38
+    pub pos_kp: f64 = 0.35
+    pub pos_kd: f64 = 0.32
+    pub hover_throttle: f64 = 0.48
 }
 
 /// Real-time sensor sample read from the physical rigid body (IMU + Barometer).
 @derive(Copy)
 pub struct ImuSample {
+    pub pos_x: f64
+    pub pos_z: f64
+    pub vx_m_s: f64
+    pub vz_hor_m_s: f64
     pub altitude_m: f64
     pub vz_m_s: f64
     pub roll_rad: f64
@@ -80,23 +89,28 @@ pub fn FlightController.new(chassis_body_id: u32, esc_comp_ids: [u32; 4], detona
 }
 
 /// Built-in example Lua MCU firmware users can customize live inside Aero Lab / Blast Range.
+/// Mixer uses right-handed Y-up convention (FL/RL at -X -> negative +Z roll torque; FR/RR at +X -> positive +Z roll torque).
 pub fn default_lua_firmware() -> str {
-    "-- Crucible Programmable Flight Controller (Lua 5.1, sandboxed)\n-- Globals provided: alt, vz, roll, pitch, yaw, r_rate, p_rate, y_rate, rc_thr, rc_roll, rc_pitch, rc_yaw, target_alt, armed, detonate\n-- Return: m1, m2, m3, m4, det_gate_v\nif not armed then return 0, 0, 0, 0, 0 end\nlocal thr = 0.56 + (target_alt - alt) * 0.40 - vz * 0.30 + (rc_thr - 0.5) * 0.35\nlocal r_cmd = (rc_roll * 0.35 - roll) * 0.35 - r_rate * 0.12\nlocal p_cmd = (rc_pitch * 0.35 - pitch) * 0.35 - p_rate * 0.12\nlocal y_cmd = rc_yaw * 0.20 - y_rate * 0.08\nlocal det_v = 0.0\nif detonate then det_v = 5.0 end\nreturn thr + p_cmd + r_cmd - y_cmd, thr + p_cmd - r_cmd + y_cmd, thr - p_cmd + r_cmd + y_cmd, thr - p_cmd - r_cmd - y_cmd, det_v\n"
+    "-- Crucible Programmable Flight Controller (Lua 5.1, sandboxed)\n-- Return: m1(FL), m2(FR), m3(RL), m4(RR), det_gate_v\nif not armed then return 0, 0, 0, 0, 0 end\nlocal thr = 0.48 + (target_alt - alt) * 0.34 - vz * 0.38 + (rc_thr - 0.5) * 0.25\nlocal r_cmd = (rc_roll * 0.32 - roll) * 0.42 - r_rate * 0.16\nlocal p_cmd = (rc_pitch * 0.32 - pitch) * 0.42 - p_rate * 0.16\nlocal y_cmd = rc_yaw * 0.20 - y_rate * 0.08\nlocal det_v = 0.0\nif detonate then det_v = 5.0 end\nreturn thr + p_cmd - r_cmd - y_cmd, thr + p_cmd + r_cmd + y_cmd, thr - p_cmd - r_cmd + y_cmd, thr - p_cmd + r_cmd - y_cmd, det_v\n"
 }
 
 priv fn clamp01(v: f64) -> f64 {
     if !std.f64.is_finite(v) || v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
 }
 
+priv fn clamp_sym(v: f64, lim: f64) -> f64 {
+    if !std.f64.is_finite(v) { 0.0 } else if v < -lim { -lim } else if v > lim { lim } else { v }
+}
+
 /// Extracts physical 6-DOF IMU & barometer readings directly from the drone's rigid body.
 pub fn sample_imu(world: crucible_physics.PhysicsWorld, chassis_id: u32) -> ImuSample {
     let idx = chassis_id.to_u64()
     if idx >= world.bodies.len() {
-        return ImuSample { altitude_m: 0.0, vz_m_s: 0.0, roll_rad: 0.0, pitch_rad: 0.0, yaw_rad: 0.0, roll_rate: 0.0, pitch_rate: 0.0, yaw_rate: 0.0 }
+        return ImuSample { pos_x: 0.0, pos_z: 0.0, vx_m_s: 0.0, vz_hor_m_s: 0.0, altitude_m: 0.0, vz_m_s: 0.0, roll_rad: 0.0, pitch_rad: 0.0, yaw_rad: 0.0, roll_rate: 0.0, pitch_rate: 0.0, yaw_rate: 0.0 }
     }
     let b = world.bodies[idx]
     let q = b.rot
-    // Right-handed Y-up: roll about Z, pitch about X, yaw about Y
+    // Right-handed Y-up: roll about Z (tilts +X down / -X up), pitch about X (tilts -Z down), yaw about Y
     let sinp = 2.0 * (q.w * q.x - q.y * q.z)
     let pitch = if sinp >= 1.0 { 1.5707963 } else if sinp <= -1.0 { -1.5707963 } else { std.f64.asin(sinp) }
     let sinr = 2.0 * (q.w * q.z + q.x * q.y)
@@ -107,6 +121,10 @@ pub fn sample_imu(world: crucible_physics.PhysicsWorld, chassis_id: u32) -> ImuS
     let yaw = std.f64.atan2(siny, cosy)
     let local_w = q.conjugate().mul_vec3(b.ang_vel)
     ImuSample {
+        pos_x: b.pos.x
+        pos_z: b.pos.z
+        vx_m_s: b.vel.x
+        vz_hor_m_s: b.vel.z
         altitude_m: b.pos.y
         vz_m_s: b.vel.y
         roll_rad: roll
@@ -123,6 +141,10 @@ priv fn run_lua_mcu(script: str, imu: ImuSample, rc: RcInput) -> Result<McuOutpu
         .Ok(v) => v
         .Err(_) => return .Err("failed to initialize Lua MCU VM")
     }
+    let _ = try vm.set_global("pos_x", .Num(imu.pos_x))
+    let _ = try vm.set_global("pos_z", .Num(imu.pos_z))
+    let _ = try vm.set_global("vx", .Num(imu.vx_m_s))
+    let _ = try vm.set_global("vz_hor", .Num(imu.vz_hor_m_s))
     let _ = try vm.set_global("alt", .Num(imu.altitude_m))
     let _ = try vm.set_global("vz", .Num(imu.vz_m_s))
     let _ = try vm.set_global("roll", .Num(imu.roll_rad))
@@ -161,7 +183,7 @@ priv fn run_lua_mcu(script: str, imu: ImuSample, rc: RcInput) -> Result<McuOutpu
         pwm_fr: clamp01(m2)
         pwm_rl: clamp01(m3)
         pwm_rr: clamp01(m4)
-        detonator_gate_v: if dv > 3.0 { 5.0 } else { 0.0 }
+        detonator_gate_v: if rc.armed && dv > 3.0 { 5.0 } else { 0.0 }
     })
 }
 
@@ -189,22 +211,42 @@ pub fn FlightController.step(
     } else {
         let base_thr = if rc.altitude_hold {
             let err = rc.target_altitude_m - imu.altitude_m
-            fc.alt_integral = std.f64.max(-0.35, std.f64.min(0.35, fc.alt_integral + err * dt))
+            fc.alt_integral = clamp_sym(fc.alt_integral + err * dt, 0.25)
             fc.gains.hover_throttle + fc.gains.alt_kp * err + fc.gains.alt_ki * fc.alt_integral - fc.gains.alt_kd * imu.vz_m_s
         } else {
             rc.throttle
         }
-        let target_roll = rc.roll * 0.35
-        let target_pitch = rc.pitch * 0.35
+        // Horizontal position/velocity hold rotated into body yaw frame (correct regardless of heading!)
+        let stick_active = std.f64.abs(rc.roll) > 0.02 || std.f64.abs(rc.pitch) > 0.02
+        let (target_roll, target_pitch) = if rc.pos_hold && !stick_active {
+            let ex = rc.target_x_m - imu.pos_x
+            let ez = rc.target_z_m - imu.pos_z
+            let cy = std.f64.cos(imu.yaw_rad)
+            let sy = std.f64.sin(imu.yaw_rad)
+            let ex_b = ex * cy - ez * sy
+            let ez_b = ex * sy + ez * cy
+            let vx_b = imu.vx_m_s * cy - imu.vz_hor_m_s * sy
+            let vz_b = imu.vx_m_s * sy + imu.vz_hor_m_s * cy
+            // Positive +Z roll tilts +Y normal toward -X; negative -Z roll tilts +Y normal toward +X
+            let des_roll = clamp_sym(-(fc.gains.pos_kp * ex_b - fc.gains.pos_kd * vx_b), 0.36)
+            // Positive +X pitch tilts +Y normal toward +Z; negative -X pitch tilts +Y normal toward -Z
+            let des_pitch = clamp_sym(fc.gains.pos_kp * ez_b - fc.gains.pos_kd * vz_b, 0.36)
+            (des_roll, des_pitch)
+        } else {
+            (clamp_sym(-rc.roll * 0.38, 0.42), clamp_sym(rc.pitch * 0.38, 0.42))
+        }
         let r_cmd = fc.gains.roll_kp * (target_roll - imu.roll_rad) - fc.gains.roll_kd * imu.roll_rate
         let p_cmd = fc.gains.pitch_kp * (target_pitch - imu.pitch_rad) - fc.gains.pitch_kd * imu.pitch_rate
-        let y_cmd = fc.gains.yaw_kp * rc.yaw - 0.08 * imu.yaw_rate
+        let y_cmd = fc.gains.yaw_kp * rc.yaw - 0.10 * imu.yaw_rate
 
+        // Correct right-handed Y-up X-frame torque signs:
+        // FL/RL sit at -X -> thrust adds -tau_z; FR/RR sit at +X -> thrust adds +tau_z!
+        // FL/FR sit at -Z -> thrust adds +tau_x; RL/RR sit at +Z -> thrust adds -tau_x!
         McuOutput {
-            pwm_fl: clamp01(base_thr + p_cmd + r_cmd - y_cmd)
-            pwm_fr: clamp01(base_thr + p_cmd - r_cmd + y_cmd)
-            pwm_rl: clamp01(base_thr - p_cmd + r_cmd + y_cmd)
-            pwm_rr: clamp01(base_thr - p_cmd - r_cmd - y_cmd)
+            pwm_fl: clamp01(base_thr + p_cmd - r_cmd - y_cmd)
+            pwm_fr: clamp01(base_thr + p_cmd + r_cmd + y_cmd)
+            pwm_rl: clamp01(base_thr - p_cmd - r_cmd + y_cmd)
+            pwm_rr: clamp01(base_thr - p_cmd + r_cmd - y_cmd)
             detonator_gate_v: if rc.armed && rc.detonate_trigger { 5.0 } else { 0.0 }
         }
     }

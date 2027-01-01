@@ -79,13 +79,16 @@ echo "==> Building Crucible (${VERSION}) for linux-x86_64 (wgpu-native: ${WGPU_L
 blood build crucible.main --release -o "${ROOT_DIR}/crucible"
 
 echo "==> Staging portable bundle from ${WGPU_SO}..."
-rm -rf "$STAGE_DIR" "$ARCHIVE"
+rm -rf "$STAGE_DIR" "$ARCHIVE" "${DIST_DIR}"/crucible-v0.1.0*
 mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib"
 
 cp "${ROOT_DIR}/crucible" "${STAGE_DIR}/bin/crucible"
 chmod 755 "${STAGE_DIR}/bin/crucible"
 cp "$WGPU_SO" "${STAGE_DIR}/lib/libwgpu_native.so"
 chmod 755 "${STAGE_DIR}/lib/libwgpu_native.so"
+if command -v patchelf >/dev/null 2>&1; then
+    patchelf --set-rpath '$ORIGIN/../lib' "${STAGE_DIR}/bin/crucible" || true
+fi
 
 cat > "${STAGE_DIR}/run.sh" << 'EOF'
 #!/usr/bin/env bash

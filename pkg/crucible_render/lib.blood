@@ -7,6 +7,9 @@ pub const MESH_BOX: u32 = 0u32
 pub const MESH_SPHERE: u32 = 1u32
 pub const MESH_CYLINDER: u32 = 2u32
 pub const MESH_GROUND: u32 = 3u32
+pub const MESH_ROTOR_BLADE: u32 = 4u32
+pub const MESH_TORUS: u32 = 5u32
+pub const MESH_CONE: u32 = 6u32
 pub const MESH_STL_BASE: u32 = 8u32
 
 /// Live scientific diagnostic overlay modes (hot-swappable with zero restart).
@@ -50,15 +53,15 @@ pub fn OverlayMode.label(m: OverlayMode) -> str {
 pub struct GraphicsSettings {
     pub render_scale: f32 = 1.0          // 0.5 .. 2.0
     pub procedural_detail: u32 = 3u32    // 1=Fast, 2=Med, 3=High, 4=Ultra (fBm octaves)
-    pub shadow_res: u32 = 1024u32        // 512, 1024, 2048, 4096
+    pub shadow_res: u32 = 2048u32        // 512, 1024, 2048, 4096
     pub pcf_softness: f32 = 1.5          // 0.5 .. 3.0
-    pub msaa_samples: u32 = 1u32         // 1 or 4
+    pub msaa_samples: u32 = 4u32         // 1 or 4
     pub ssao_enabled: bool = true
     pub bloom_enabled: bool = true
     pub bloom_intensity: f32 = 0.65      // 0.0 .. 1.5
-    pub exposure: f32 = 1.15             // 0.4 .. 2.5
+    pub exposure: f32 = 0.96             // 0.4 .. 2.5
     pub overlay_mode: OverlayMode = .Pbr
-    pub overlay_blend: f32 = 0.82        // 0.0 .. 1.0
+    pub overlay_blend: f32 = 0.74        // 0.0 .. 1.0
     pub vsync: bool = true
     pub fps_cap: u32 = 60u32
 }
@@ -99,6 +102,29 @@ pub fn OrbitCamera.eye(c: OrbitCamera) -> math.Vec3 {
     )
 }
 
+/// Unprojects a viewport pixel coordinate `(px, py)` into a 3D world ray `(origin, dir)`.
+pub fn OrbitCamera.screen_ray(c: OrbitCamera, px: f32, py: f32, vp_w: f32, vp_h: f32) -> (math.DVec3, math.DVec3) {
+    let w = std.f32.max(vp_w, 1.0)
+    let h = std.f32.max(vp_h, 1.0)
+    let aspect = w / h
+    let eye = c.eye()
+    let view = math.Mat4.look_at_rh(eye, c.target, math.Vec3.Y)
+    let proj = math.Mat4.perspective_rh_zo(c.fov_deg * 0.017453292, aspect, c.near_m, c.far_m)
+    let vp = proj.mul(view)
+    let inv_vp = vp.try_inverse() ?? math.Mat4.IDENTITY
+
+    let ndc_x = (2.0 * px / w) - 1.0
+    let ndc_y = 1.0 - (2.0 * py / h)
+    let near_h = inv_vp.mul_vec4(math.Vec4.new(ndc_x, ndc_y, 0.0, 1.0))
+    let far_h = inv_vp.mul_vec4(math.Vec4.new(ndc_x, ndc_y, 1.0, 1.0))
+    let nw = if std.f32.abs(near_h.w) > 1.0e-6 { near_h.w } else { 1.0 }
+    let fw = if std.f32.abs(far_h.w) > 1.0e-6 { far_h.w } else { 1.0 }
+    let p_near = math.DVec3.new((near_h.x / nw).to_f64(), (near_h.y / nw).to_f64(), (near_h.z / nw).to_f64())
+    let p_far = math.DVec3.new((far_h.x / fw).to_f64(), (far_h.y / fw).to_f64(), (far_h.z / fw).to_f64())
+    let dir = p_far.sub(p_near).normalize_or_zero()
+    (p_near, dir)
+}
+
 @repr(C) @derive(Copy)
 pub struct R3dVertex {
     pub px: f32, pub py: f32, pub pz: f32
@@ -128,6 +154,8 @@ pub struct R3dFrameConfig {
     pub light_view_proj: [f32; 16]
     pub cam_pos: [f32; 4]
     pub sun_dir: [f32; 4]
+    pub cam_right: [f32; 4]
+    pub cam_up: [f32; 4]
     pub out_width: u32
     pub out_height: u32
     pub render_scale: f32
@@ -147,6 +175,7 @@ pub struct R3dFrameConfig {
 pub extern service R3dNative {
     fn create() -> u64 = "crucible_r3d_create"
     fn destroy(handle: u64) = "crucible_r3d_destroy"
+    fn clear_stl_meshes(handle: u64) = "crucible_r3d_clear_stl_meshes"
     fn upload_mesh(handle: u64, mesh_slot: u32, verts: [R3dVertex], indices: [u32]) -> i32 = "crucible_r3d_upload_mesh"
     fn render(
         handle: u64,
@@ -154,7 +183,7 @@ pub extern service R3dNative {
         instances: [R3dInstance],
         inst_mesh_slots: [u32],
         particles: [R3dParticle],
-        mut out_bgra: [u8]
+        mut out_rgba: [u8]
     ) -> i32 = "crucible_r3d_render"
 }
 
@@ -169,14 +198,20 @@ pub fn Renderer3D.open() -> Option<Renderer3D> needs { R3dNative } {
     if h == 0u64 { return .None }
     let r = Renderer3D { handle: h, uploaded_stl_count: 0u32 }
     // Upload parametric HD base meshes (0 bytes stored on disk!)
-    let (bv, bi) = build_unit_box_mesh()
+    let (bv, bi) = build_beveled_box_mesh(0.045)
     let _ = R3dNative.upload_mesh(r.handle, MESH_BOX, bv.view_of(), bi.view_of())
-    let (sv, si) = build_unit_sphere_mesh(20u32, 14u32)
+    let (sv, si) = build_unit_sphere_mesh(32u32, 20u32)
     let _ = R3dNative.upload_mesh(r.handle, MESH_SPHERE, sv.view_of(), si.view_of())
-    let (cv, ci) = build_unit_cylinder_mesh(24u32)
+    let (cv, ci) = build_unit_cylinder_mesh(36u32)
     let _ = R3dNative.upload_mesh(r.handle, MESH_CYLINDER, cv.view_of(), ci.view_of())
     let (gv, gi) = build_ground_plane_mesh(120.0)
     let _ = R3dNative.upload_mesh(r.handle, MESH_GROUND, gv.view_of(), gi.view_of())
+    let (rv, ri) = build_rotor_blade_mesh()
+    let _ = R3dNative.upload_mesh(r.handle, MESH_ROTOR_BLADE, rv.view_of(), ri.view_of())
+    let (tv, ti) = build_torus_mesh(24u32, 12u32, 0.72, 0.28)
+    let _ = R3dNative.upload_mesh(r.handle, MESH_TORUS, tv.view_of(), ti.view_of())
+    let (nv, ni) = build_cone_mesh(24u32)
+    let _ = R3dNative.upload_mesh(r.handle, MESH_CONE, nv.view_of(), ni.view_of())
     .Some(r)
 }
 
@@ -187,24 +222,59 @@ pub fn Renderer3D.close(mut r: Renderer3D) needs { R3dNative } {
     }
 }
 
-/// Uploads an ingested STL mesh to a dedicated GPU mesh slot (`MESH_STL_BASE + stl_index`).
+/// Releases all uploaded STL mesh slots (8..127) cleanly when switching modes.
+pub fn Renderer3D.clear_stl_meshes(mut r: Renderer3D) needs { R3dNative } {
+    if r.handle != 0u64 {
+        R3dNative.clear_stl_meshes(r.handle)
+    }
+    r.uploaded_stl_count = 0u32
+}
+
+/// Uploads an ingested STL mesh to a dedicated GPU mesh slot (`MESH_STL_BASE + stl_index`)
+/// with angle-thresholded (45 deg) smooth vertex normals for curved gears, wheels, and shells.
 pub fn Renderer3D.upload_stl(mut r: Renderer3D, stl_index: u32, mesh: crucible_stl.StlMesh) -> bool needs { R3dNative } {
     let slot = MESH_STL_BASE + stl_index
     if slot >= 128u32 { return false }
-    let verts: Vec<R3dVertex> = Vec.with_capacity<R3dVertex>(mesh.triangles.len() * 3)
-    let idxs: Vec<u32> = Vec.with_capacity<u32>(mesh.triangles.len() * 3)
-    for i in 0..mesh.triangles.len() {
+    let tcount = mesh.triangles.len()
+    if tcount == 0 { return false }
+    let verts: Vec<R3dVertex> = Vec.with_capacity<R3dVertex>(tcount * 3)
+    let idxs: Vec<u32> = Vec.with_capacity<u32>(tcount * 3)
+
+    let do_smooth = tcount <= 1500
+    let cos_thresh: f64 = 0.70710678
+    let eps2: f64 = 1.0e-9
+
+    for i in 0..tcount {
         let t = mesh.triangles[i]
+        let tn = t.normal
         let base = verts.len().to_u32()
-        let nx = t.normal.x.to_f32()
-        let ny = t.normal.y.to_f32()
-        let nz = t.normal.z.to_f32()
-        verts.push(R3dVertex { px: t.v0.x.to_f32(), py: t.v0.y.to_f32(), pz: t.v0.z.to_f32(), nx, ny, nz, u: 0.0, v: 0.0 })
-        verts.push(R3dVertex { px: t.v1.x.to_f32(), py: t.v1.y.to_f32(), pz: t.v1.z.to_f32(), nx, ny, nz, u: 1.0, v: 0.0 })
-        verts.push(R3dVertex { px: t.v2.x.to_f32(), py: t.v2.y.to_f32(), pz: t.v2.z.to_f32(), nx, ny, nz, u: 0.5, v: 1.0 })
+        let v_arr: [math.DVec3; 3] = [t.v0, t.v1, t.v2]
+        let u_arr: [f32; 3] = [0.0, 1.0, 0.5]
+        let w_arr: [f32; 3] = [0.0, 0.0, 1.0]
+        for k in 0..3u64 {
+            let p = v_arr[k]
+            let acc = tn
+            if do_smooth {
+                for j in 0..tcount {
+                    if j == i { continue }
+                    let tj = mesh.triangles[j]
+                    if tj.normal.dot(tn) < cos_thresh { continue }
+                    let d0 = tj.v0.sub(p)
+                    let d1 = tj.v1.sub(p)
+                    let d2 = tj.v2.sub(p)
+                    if d0.dot(d0) < eps2 || d1.dot(d1) < eps2 || d2.dot(d2) < eps2 {
+                        acc = acc.add(tj.normal)
+                    }
+                }
+            }
+            let sn = acc.normalize_or_zero()
+            let nx = if sn.dot(sn) > 0.5 { sn.x.to_f32() } else { tn.x.to_f32() }
+            let ny = if sn.dot(sn) > 0.5 { sn.y.to_f32() } else { tn.y.to_f32() }
+            let nz = if sn.dot(sn) > 0.5 { sn.z.to_f32() } else { tn.z.to_f32() }
+            verts.push(R3dVertex { px: p.x.to_f32(), py: p.y.to_f32(), pz: p.z.to_f32(), nx, ny, nz, u: u_arr[k], v: w_arr[k] })
+        }
         idxs.push(base); idxs.push(base + 1u32); idxs.push(base + 2u32)
     }
-    if verts.len() == 0 { return false }
     let ok = R3dNative.upload_mesh(r.handle, slot, verts.view_of(), idxs.view_of()) == 0i32
     if ok && stl_index + 1u32 > r.uploaded_stl_count {
         r.uploaded_stl_count = stl_index + 1u32
@@ -235,11 +305,16 @@ pub fn build_frame_config(
     let vp = proj.mul(view)
     let inv_vp = vp.try_inverse() ?? math.Mat4.IDENTITY
 
-    // Sun directional orthographic shadow matrix centered on camera target
+    let fwd = cam.target.sub(eye).normalize_or_zero()
+    let right_raw = fwd.cross(math.Vec3.Y)
+    let right = if right_raw.dot(right_raw) > 1.0e-5 { right_raw.normalize_or_zero() } else { math.Vec3.X }
+    let up = right.cross(fwd).normalize_or_zero()
+
+    // Sun directional orthographic shadow matrix tightly fitted to camera distance
     let sun_dir = math.Vec3.new(0.55, 0.78, 0.42).normalize_or_zero()
     let sun_pos = cam.target.add(sun_dir.scale(35.0))
     let l_view = math.Mat4.look_at_rh(sun_pos, cam.target, math.Vec3.Y)
-    let shadow_span: f32 = 22.0
+    let shadow_span = std.f32.max(3.6, std.f32.min(28.0, cam.distance * 1.35))
     let l_proj = math.Mat4.orthographic_rh_zo(-shadow_span, shadow_span, -shadow_span, shadow_span, 1.0, 95.0)
     let l_vp = l_proj.mul(l_view)
 
@@ -249,6 +324,8 @@ pub fn build_frame_config(
         light_view_proj: mat4_to_array(l_vp)
         cam_pos: [eye.x, eye.y, eye.z, cam.fov_deg * 0.017453292]
         sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 2.8]
+        cam_right: [right.x, right.y, right.z, 0.0]
+        cam_up: [up.x, up.y, up.z, 0.0]
         out_width: out_w
         out_height: out_h
         render_scale: settings.render_scale
@@ -266,17 +343,17 @@ pub fn build_frame_config(
     }
 }
 
-/// Renders one complete HD PBR frame into `out_bgra` (`out_w * out_h * 4` bytes).
+/// Renders one complete HD PBR frame into `out_rgba` (`out_w * out_h * 4` bytes).
 pub fn Renderer3D.render_frame(
     r: Renderer3D,
     cfg: R3dFrameConfig,
     instances: [R3dInstance],
     mesh_slots: [u32],
     particles: [R3dParticle],
-    mut out_bgra: [u8]
+    mut out_rgba: [u8]
 ) -> bool needs { R3dNative } {
     if r.handle == 0u64 { return false }
-    R3dNative.render(r.handle, cfg, instances, mesh_slots, particles, mut out_bgra) == 0i32
+    R3dNative.render(r.handle, cfg, instances, mesh_slots, particles, mut out_rgba) == 0i32
 }
 
 /// Helper building an `R3dInstance` for the proving-ground apron floor plane.
@@ -288,6 +365,36 @@ pub fn make_ground_instance(ground_y: f32) -> R3dInstance {
         pbr_params: [0.85, 0.0, 0.0, 1.0]
         phys_state: [293.15, 0.0, 0.0, 0.0]
         meta: [12.0, 0.0, 0.0, 0.0] // SoilTerrain proving-ground grid
+    }
+}
+
+/// Helper building an `R3dInstance` with selection/hover/emissive flags (`meta[3]`).
+pub fn make_body_instance_ex(
+    pos: math.DVec3,
+    rot: math.DQuat,
+    scale: math.Vec3,
+    mat: crucible_materials.MaterialProps,
+    temp_k: f64,
+    voltage_v: f64,
+    current_a: f64,
+    stress_ratio: f64,
+    signed_stress_pa: f64,
+    melt_fraction: f64,
+    flags: u32
+) -> R3dInstance {
+    let t = math.Transform.from_scale_rotation_translation(scale, rot.to_f32(), pos.to_f32())
+    let m = t.to_mat4()
+    R3dInstance {
+        model: mat4_to_array(m)
+        albedo_metallic: [mat.albedo_r, mat.albedo_g, mat.albedo_b, mat.metallic]
+        pbr_params: [mat.roughness, mat.clearcoat, mat.anisotropy, mat.pattern_scale_m]
+        phys_state: [temp_k.to_f32(), voltage_v.to_f32(), current_a.to_f32(), stress_ratio.to_f32()]
+        meta: [
+            mat.surface_kind.to_u32().to_f32(),
+            if signed_stress_pa >= 0.0 { 1.0 } else { -1.0 },
+            melt_fraction.to_f32(),
+            flags.to_f32(),
+        ]
     }
 }
 
@@ -304,20 +411,7 @@ pub fn make_body_instance(
     signed_stress_pa: f64,
     melt_fraction: f64
 ) -> R3dInstance {
-    let t = math.Transform.from_scale_rotation_translation(scale, rot.to_f32(), pos.to_f32())
-    let m = t.to_mat4()
-    R3dInstance {
-        model: mat4_to_array(m)
-        albedo_metallic: [mat.albedo_r, mat.albedo_g, mat.albedo_b, mat.metallic]
-        pbr_params: [mat.roughness, mat.clearcoat, mat.anisotropy, mat.pattern_scale_m]
-        phys_state: [temp_k.to_f32(), voltage_v.to_f32(), current_a.to_f32(), stress_ratio.to_f32()]
-        meta: [
-            mat.surface_kind.to_u32().to_f32(),
-            if signed_stress_pa >= 0.0 { 1.0 } else { -1.0 },
-            melt_fraction.to_f32(),
-            0.0,
-        ]
-    }
+    make_body_instance_ex(pos, rot, scale, mat, temp_k, voltage_v, current_a, stress_ratio, signed_stress_pa, melt_fraction, 0u32)
 }
 
 // === PARAMETRIC HD MESH GENERATORS (0 BYTES ON DISK) ===
@@ -337,19 +431,112 @@ priv fn push_face(
     idx.push(base); idx.push(base + 2u32); idx.push(base + 3u32)
 }
 
-/// Unit box [-1, +1]^3 (scaled per instance by body half-extents).
+priv fn push_quad_smooth(
+    mut v: Vec<R3dVertex>,
+    mut idx: Vec<u32>,
+    p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3,
+    n0: math.Vec3, n1: math.Vec3, n2: math.Vec3, n3: math.Vec3
+) {
+    let base = v.len().to_u32()
+    v.push(R3dVertex { px: p0.x, py: p0.y, pz: p0.z, nx: n0.x, ny: n0.y, nz: n0.z, u: 0.0, v: 0.0 })
+    v.push(R3dVertex { px: p1.x, py: p1.y, pz: p1.z, nx: n1.x, ny: n1.y, nz: n1.z, u: 1.0, v: 0.0 })
+    v.push(R3dVertex { px: p2.x, py: p2.y, pz: p2.z, nx: n2.x, ny: n2.y, nz: n2.z, u: 1.0, v: 1.0 })
+    v.push(R3dVertex { px: p3.x, py: p3.y, pz: p3.z, nx: n3.x, ny: n3.y, nz: n3.z, u: 0.0, v: 1.0 })
+    idx.push(base); idx.push(base + 1u32); idx.push(base + 2u32)
+    idx.push(base); idx.push(base + 2u32); idx.push(base + 3u32)
+}
+
+/// Unit box [-1, +1]^3 (flat faces, kept for reference/tests).
 pub fn build_unit_box_mesh() -> (Vec<R3dVertex>, Vec<u32>) {
     let v: Vec<R3dVertex> = []
     let idx: Vec<u32> = []
-    // +Z, -Z
     push_face(mut v, mut idx, math.Vec3.new(-1.0, -1.0, 1.0), math.Vec3.new(1.0, -1.0, 1.0), math.Vec3.new(1.0, 1.0, 1.0), math.Vec3.new(-1.0, 1.0, 1.0), math.Vec3.Z)
     push_face(mut v, mut idx, math.Vec3.new(1.0, -1.0, -1.0), math.Vec3.new(-1.0, -1.0, -1.0), math.Vec3.new(-1.0, 1.0, -1.0), math.Vec3.new(1.0, 1.0, -1.0), math.Vec3.new(0.0, 0.0, -1.0))
-    // +X, -X
     push_face(mut v, mut idx, math.Vec3.new(1.0, -1.0, 1.0), math.Vec3.new(1.0, -1.0, -1.0), math.Vec3.new(1.0, 1.0, -1.0), math.Vec3.new(1.0, 1.0, 1.0), math.Vec3.X)
     push_face(mut v, mut idx, math.Vec3.new(-1.0, -1.0, -1.0), math.Vec3.new(-1.0, -1.0, 1.0), math.Vec3.new(-1.0, 1.0, 1.0), math.Vec3.new(-1.0, 1.0, -1.0), math.Vec3.new(-1.0, 0.0, 0.0))
-    // +Y, -Y
     push_face(mut v, mut idx, math.Vec3.new(-1.0, 1.0, 1.0), math.Vec3.new(1.0, 1.0, 1.0), math.Vec3.new(1.0, 1.0, -1.0), math.Vec3.new(-1.0, 1.0, -1.0), math.Vec3.Y)
     push_face(mut v, mut idx, math.Vec3.new(-1.0, -1.0, -1.0), math.Vec3.new(1.0, -1.0, -1.0), math.Vec3.new(1.0, -1.0, 1.0), math.Vec3.new(-1.0, -1.0, 1.0), math.Vec3.new(0.0, -1.0, 0.0))
+    (v, idx)
+}
+
+/// Beveled chamfered unit box [-1, +1]^3 so specular highlights kiss every brick, beam & PCB edge!
+pub fn build_beveled_box_mesh(bevel: f32) -> (Vec<R3dVertex>, Vec<u32>) {
+    let b = std.f32.max(0.01, std.f32.min(0.18, bevel))
+    let a = 1.0 - b
+    let v: Vec<R3dVertex> = []
+    let idx: Vec<u32> = []
+    // 6 main inset faces
+    push_face(mut v, mut idx, math.Vec3.new(-a, -a,  1.0), math.Vec3.new( a, -a,  1.0), math.Vec3.new( a,  a,  1.0), math.Vec3.new(-a,  a,  1.0), math.Vec3.Z)
+    push_face(mut v, mut idx, math.Vec3.new( a, -a, -1.0), math.Vec3.new(-a, -a, -1.0), math.Vec3.new(-a,  a, -1.0), math.Vec3.new( a,  a, -1.0), math.Vec3.new(0.0, 0.0, -1.0))
+    push_face(mut v, mut idx, math.Vec3.new( 1.0, -a,  a), math.Vec3.new( 1.0, -a, -a), math.Vec3.new( 1.0,  a, -a), math.Vec3.new( 1.0,  a,  a), math.Vec3.X)
+    push_face(mut v, mut idx, math.Vec3.new(-1.0, -a, -a), math.Vec3.new(-1.0, -a,  a), math.Vec3.new(-1.0,  a,  a), math.Vec3.new(-1.0,  a, -a), math.Vec3.new(-1.0, 0.0, 0.0))
+    push_face(mut v, mut idx, math.Vec3.new(-a,  1.0,  a), math.Vec3.new( a,  1.0,  a), math.Vec3.new( a,  1.0, -a), math.Vec3.new(-a,  1.0, -a), math.Vec3.Y)
+    push_face(mut v, mut idx, math.Vec3.new(-a, -1.0, -a), math.Vec3.new( a, -1.0, -a), math.Vec3.new( a, -1.0,  a), math.Vec3.new(-a, -1.0,  a), math.Vec3.new(0.0, -1.0, 0.0))
+    // 12 45-degree chamfer strips (4 horizontal top, 4 horizontal bottom, 4 vertical corners)
+    let signs: [f32; 2] = [-1.0, 1.0]
+    let d2: f32 = 0.70710678
+    for sy_i in 0..2u64 {
+        let sy = signs[sy_i]
+        // Z-facing top/bottom strips
+        for sz_i in 0..2u64 {
+            let sz = signs[sz_i]
+            let ny = sy * d2
+            let nz = sz * d2
+            let n = math.Vec3.new(0.0, ny, nz)
+            if sy * sz > 0.0 {
+                push_face(mut v, mut idx, math.Vec3.new(-a, sy * a, sz), math.Vec3.new(a, sy * a, sz), math.Vec3.new(a, sy, sz * a), math.Vec3.new(-a, sy, sz * a), n)
+            } else {
+                push_face(mut v, mut idx, math.Vec3.new(-a, sy, sz * a), math.Vec3.new(a, sy, sz * a), math.Vec3.new(a, sy * a, sz), math.Vec3.new(-a, sy * a, sz), n)
+            }
+        }
+        // X-facing top/bottom strips
+        for sx_i in 0..2u64 {
+            let sx = signs[sx_i]
+            let ny = sy * d2
+            let nx = sx * d2
+            let n = math.Vec3.new(nx, ny, 0.0)
+            if sy * sx > 0.0 {
+                push_face(mut v, mut idx, math.Vec3.new(sx, sy * a, -a), math.Vec3.new(sx, sy * a, a), math.Vec3.new(sx * a, sy, a), math.Vec3.new(sx * a, sy, -a), n)
+            } else {
+                push_face(mut v, mut idx, math.Vec3.new(sx * a, sy, -a), math.Vec3.new(sx * a, sy, a), math.Vec3.new(sx, sy * a, a), math.Vec3.new(sx, sy * a, -a), n)
+            }
+        }
+    }
+    // 4 vertical edge bevel strips
+    for sx_i in 0..2u64 {
+        let sx = signs[sx_i]
+        for sz_i in 0..2u64 {
+            let sz = signs[sz_i]
+            let n = math.Vec3.new(sx * d2, 0.0, sz * d2)
+            if sx * sz > 0.0 {
+                push_face(mut v, mut idx, math.Vec3.new(sx * a, -a, sz), math.Vec3.new(sx, -a, sz * a), math.Vec3.new(sx, a, sz * a), math.Vec3.new(sx * a, a, sz), n)
+            } else {
+                push_face(mut v, mut idx, math.Vec3.new(sx, -a, sz * a), math.Vec3.new(sx * a, -a, sz), math.Vec3.new(sx * a, a, sz), math.Vec3.new(sx, a, sz * a), n)
+            }
+        }
+    }
+    // 8 corner bevel triangles
+    let d3: f32 = 0.57735027
+    for sx_i in 0..2u64 {
+        let sx = signs[sx_i]
+        for sy_i in 0..2u64 {
+            let sy = signs[sy_i]
+            for sz_i in 0..2u64 {
+                let sz = signs[sz_i]
+                let nx = sx * d3
+                let ny = sy * d3
+                let nz = sz * d3
+                let p0 = math.Vec3.new(sx, sy * a, sz * a)
+                let p1 = math.Vec3.new(sx * a, sy, sz * a)
+                let p2 = math.Vec3.new(sx * a, sy * a, sz)
+                let base = v.len().to_u32()
+                v.push(R3dVertex { px: p0.x, py: p0.y, pz: p0.z, nx, ny, nz, u: 0.0, v: 0.0 })
+                v.push(R3dVertex { px: p1.x, py: p1.y, pz: p1.z, nx, ny, nz, u: 1.0, v: 0.0 })
+                v.push(R3dVertex { px: p2.x, py: p2.y, pz: p2.z, nx, ny, nz, u: 0.5, v: 1.0 })
+                idx.push(base); idx.push(base + 1u32); idx.push(base + 2u32)
+            }
+        }
+    }
     (v, idx)
 }
 
@@ -385,7 +572,6 @@ pub fn build_unit_sphere_mesh(segs: u32, rings: u32) -> (Vec<R3dVertex>, Vec<u32
 pub fn build_unit_cylinder_mesh(segs: u32) -> (Vec<R3dVertex>, Vec<u32>) {
     let v: Vec<R3dVertex> = []
     let idx: Vec<u32> = []
-    // Side walls
     for s in 0..(segs + 1u32) {
         let a = 6.2831853 * s.to_f32() / segs.to_f32()
         let cx = std.f32.cos(a)
@@ -399,7 +585,6 @@ pub fn build_unit_cylinder_mesh(segs: u32) -> (Vec<R3dVertex>, Vec<u32>) {
         idx.push(b); idx.push(b + 2u32); idx.push(b + 1u32)
         idx.push(b + 1u32); idx.push(b + 2u32); idx.push(b + 3u32)
     }
-    // Top & bottom caps
     let top_c = v.len().to_u32()
     v.push(R3dVertex { px: 0.0, py: 1.0, pz: 0.0, nx: 0.0, ny: 1.0, nz: 0.0, u: 0.5, v: 0.5 })
     let bot_c = v.len().to_u32()
@@ -417,6 +602,109 @@ pub fn build_unit_cylinder_mesh(segs: u32) -> (Vec<R3dVertex>, Vec<u32>) {
         let t1 = ring_base + (s + 1u32) * 2u32
         idx.push(top_c); idx.push(t1); idx.push(t0)
         idx.push(bot_c); idx.push(t0 + 1u32); idx.push(t1 + 1u32)
+    }
+    (v, idx)
+}
+
+/// Tapered twin-blade pitched drone propeller + central hub (radius 1.0, spins about Y).
+pub fn build_rotor_blade_mesh() -> (Vec<R3dVertex>, Vec<u32>) {
+    let v: Vec<R3dVertex> = []
+    let idx: Vec<u32> = []
+    // Central hub box
+    let h: f32 = 0.12
+    let hy: f32 = 0.22
+    push_face(mut v, mut idx, math.Vec3.new(-h, -hy, h), math.Vec3.new(h, -hy, h), math.Vec3.new(h, hy, h), math.Vec3.new(-h, hy, h), math.Vec3.Z)
+    push_face(mut v, mut idx, math.Vec3.new(h, -hy, -h), math.Vec3.new(-h, -hy, -h), math.Vec3.new(-h, hy, -h), math.Vec3.new(h, hy, -h), math.Vec3.new(0.0, 0.0, -1.0))
+    push_face(mut v, mut idx, math.Vec3.new(h, -hy, h), math.Vec3.new(h, -hy, -h), math.Vec3.new(h, hy, -h), math.Vec3.new(h, hy, h), math.Vec3.X)
+    push_face(mut v, mut idx, math.Vec3.new(-h, -hy, -h), math.Vec3.new(-h, -hy, h), math.Vec3.new(-h, hy, h), math.Vec3.new(-h, hy, -h), math.Vec3.new(-1.0, 0.0, 0.0))
+    push_face(mut v, mut idx, math.Vec3.new(-h, hy, h), math.Vec3.new(h, hy, h), math.Vec3.new(h, hy, -h), math.Vec3.new(-h, hy, -h), math.Vec3.Y)
+    push_face(mut v, mut idx, math.Vec3.new(-h, -hy, -h), math.Vec3.new(h, -hy, -h), math.Vec3.new(h, -hy, h), math.Vec3.new(-h, -hy, h), math.Vec3.new(0.0, -1.0, 0.0))
+
+    // Two tapered pitched blades (+X and -X)
+    let dirs: [f32; 2] = [1.0, -1.0]
+    for di in 0..2u64 {
+        let s = dirs[di]
+        let r0 = s * 0.10
+        let r1 = s * 1.00
+        let c0: f32 = 0.085
+        let c1: f32 = 0.042
+        let p_up: f32 = 0.09
+        let p_dn: f32 = -0.06
+        let t: f32 = 0.028
+        // Top airfoil plane
+        push_face(
+            mut v, mut idx,
+            math.Vec3.new(r0, p_up + t, -c0 * s),
+            math.Vec3.new(r1, p_up * 0.55 + t, -c1 * s),
+            math.Vec3.new(r1, p_dn * 0.55 + t, c1 * s),
+            math.Vec3.new(r0, p_dn + t, c0 * s),
+            math.Vec3.new(0.0, 0.94, 0.34 * s)
+        )
+        // Bottom airfoil plane
+        push_face(
+            mut v, mut idx,
+            math.Vec3.new(r0, p_dn - t, c0 * s),
+            math.Vec3.new(r1, p_dn * 0.55 - t, c1 * s),
+            math.Vec3.new(r1, p_up * 0.55 - t, -c1 * s),
+            math.Vec3.new(r0, p_up - t, -c0 * s),
+            math.Vec3.new(0.0, -0.94, -0.34 * s)
+        )
+    }
+    (v, idx)
+}
+
+/// Smooth parametric torus (for copper toroidal inductor coils on PCBs!).
+pub fn build_torus_mesh(major_segs: u32, minor_segs: u32, major_r: f32, minor_r: f32) -> (Vec<R3dVertex>, Vec<u32>) {
+    let v: Vec<R3dVertex> = []
+    let idx: Vec<u32> = []
+    for i in 0..major_segs {
+        let u0 = 6.2831853 * i.to_f32() / major_segs.to_f32()
+        let u1 = 6.2831853 * (i + 1u32).to_f32() / major_segs.to_f32()
+        let cu0 = std.f32.cos(u0); let su0 = std.f32.sin(u0)
+        let cu1 = std.f32.cos(u1); let su1 = std.f32.sin(u1)
+        for j in 0..minor_segs {
+            let v0 = 6.2831853 * j.to_f32() / minor_segs.to_f32()
+            let v1 = 6.2831853 * (j + 1u32).to_f32() / minor_segs.to_f32()
+            let cv0 = std.f32.cos(v0); let sv0 = std.f32.sin(v0)
+            let cv1 = std.f32.cos(v1); let sv1 = std.f32.sin(v1)
+            let p0 = math.Vec3.new((major_r + minor_r * cv0) * cu0, minor_r * sv0, (major_r + minor_r * cv0) * su0)
+            let p1 = math.Vec3.new((major_r + minor_r * cv0) * cu1, minor_r * sv0, (major_r + minor_r * cv0) * su1)
+            let p2 = math.Vec3.new((major_r + minor_r * cv1) * cu1, minor_r * sv1, (major_r + minor_r * cv1) * su1)
+            let p3 = math.Vec3.new((major_r + minor_r * cv1) * cu0, minor_r * sv1, (major_r + minor_r * cv1) * su0)
+            let n0 = math.Vec3.new(cv0 * cu0, sv0, cv0 * su0)
+            let n1 = math.Vec3.new(cv0 * cu1, sv0, cv0 * su1)
+            let n2 = math.Vec3.new(cv1 * cu1, sv1, cv1 * su1)
+            let n3 = math.Vec3.new(cv1 * cu0, sv1, cv1 * su0)
+            push_quad_smooth(mut v, mut idx, p0, p1, p2, p3, n0, n1, n2, n3)
+        }
+    }
+    (v, idx)
+}
+
+/// Smooth parametric cone (radius 1.0, base y = -1.0, apex y = +1.0 — for turret roofs & nozzles!).
+pub fn build_cone_mesh(segs: u32) -> (Vec<R3dVertex>, Vec<u32>) {
+    let v: Vec<R3dVertex> = []
+    let idx: Vec<u32> = []
+    let ny: f32 = 0.4472136
+    let nr: f32 = 0.8944272
+    let bot_c = v.len().to_u32()
+    v.push(R3dVertex { px: 0.0, py: -1.0, pz: 0.0, nx: 0.0, ny: -1.0, nz: 0.0, u: 0.5, v: 0.5 })
+    for s in 0..segs {
+        let a0 = 6.2831853 * s.to_f32() / segs.to_f32()
+        let a1 = 6.2831853 * (s + 1u32).to_f32() / segs.to_f32()
+        let c0 = std.f32.cos(a0); let s0 = std.f32.sin(a0)
+        let c1 = std.f32.cos(a1); let s1 = std.f32.sin(a1)
+        let am = 0.5 * (a0 + a1)
+        let base = v.len().to_u32()
+        v.push(R3dVertex { px: c0, py: -1.0, pz: s0, nx: c0 * nr, ny, nz: s0 * nr, u: 0.0, v: 0.0 })
+        v.push(R3dVertex { px: c1, py: -1.0, pz: s1, nx: c1 * nr, ny, nz: s1 * nr, u: 1.0, v: 0.0 })
+        v.push(R3dVertex { px: 0.0, py: 1.0, pz: 0.0, nx: std.f32.cos(am) * nr, ny, nz: std.f32.sin(am) * nr, u: 0.5, v: 1.0 })
+        idx.push(base); idx.push(base + 2u32); idx.push(base + 1u32)
+        // Cap tri
+        let cb = v.len().to_u32()
+        v.push(R3dVertex { px: c0, py: -1.0, pz: s0, nx: 0.0, ny: -1.0, nz: 0.0, u: 0.5 + 0.5 * c0, v: 0.5 + 0.5 * s0 })
+        v.push(R3dVertex { px: c1, py: -1.0, pz: s1, nx: 0.0, ny: -1.0, nz: 0.0, u: 0.5 + 0.5 * c1, v: 0.5 + 0.5 * s1 })
+        idx.push(bot_c); idx.push(cb); idx.push(cb + 1u32)
     }
     (v, idx)
 }

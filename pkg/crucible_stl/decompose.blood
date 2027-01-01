@@ -19,16 +19,22 @@ priv fn ray_hits_triangle(orig: math.DVec3, dir: math.DVec3, t: StlTriangle) -> 
     dist > 1.0e-9
 }
 
-/// Ray-parity inside test using a slightly irrational direction to avoid coplanar edge hits.
+/// 3-ray majority-vote parity inside test using distinct slightly irrational directions to eliminate edge/vertex grazing errors.
 pub fn point_inside_mesh(p: math.DVec3, tris: [StlTriangle]) -> bool {
-    let dir = math.DVec3.new(1.0, 0.137291, 0.071913).normalize_or_zero()
-    let hits: u64 = 0
+    let d0 = math.DVec3.new(1.0, 0.137291, 0.071913).normalize_or_zero()
+    let d1 = math.DVec3.new(-0.091347, 1.0, 0.163829).normalize_or_zero()
+    let d2 = math.DVec3.new(0.118403, -0.083719, 1.0).normalize_or_zero()
+    let h0: u64 = 0
+    let h1: u64 = 0
+    let h2: u64 = 0
     for i in 0..tris.len() {
-        if ray_hits_triangle(p, dir, tris[i]) {
-            hits += 1
-        }
+        let tri = tris[i]
+        if ray_hits_triangle(p, d0, tri) { h0 += 1 }
+        if ray_hits_triangle(p, d1, tri) { h1 += 1 }
+        if ray_hits_triangle(p, d2, tri) { h2 += 1 }
     }
-    (hits % 2) == 1
+    let votes: u32 = (h0 % 2).to_u32() + (h1 % 2).to_u32() + (h2 % 2).to_u32()
+    votes >= 2u32
 }
 
 /// Extracts compact convex extreme-point vertices (sampled along 26 cardinal/diagonal directions

@@ -1,5 +1,5 @@
-/// Playable, physically accurate end-to-end showcase builders for all 7 Crucible divisions.
-/// Every assembly is built procedurally in Blood (zero external binary scene blobs).
+/// Playable, physically accurate, rock-solid end-to-end showcase builders for all 7 Crucible divisions.
+/// Zero unintended Step-1 fractures; every assembly is generated procedurally in Blood (0 KB disk assets).
 namespace crucible_modes
 
 /// Constructs a complete, ready-to-simulate `CrucibleSession` for any of the 7 branded modes.
@@ -18,6 +18,7 @@ pub fn build_mode_showcase(mode: GameMode) -> CrucibleSession {
 priv fn base_session(mode: GameMode, ch_title: str, ch_obj: str) -> CrucibleSession {
     CrucibleSession {
         mode
+        scene_gen: 1u64
         reg: crucible_materials.MaterialRegistry.default()
         physics: crucible_physics.PhysicsWorld.new(crucible_physics.PhysicsConfig.earth())
         thermo: crucible_thermo.ThermoField.new(crucible_thermo.ThermoConfig {})
@@ -36,147 +37,322 @@ priv fn base_session(mode: GameMode, ch_title: str, ch_obj: str) -> CrucibleSess
         gravity_preset: .Earth
         time_scale: 1.0
         paused: false
-        selected_body_id: 0i32
+        selected_body_id: -1i32
         selected_material_id: crucible_materials.MAT_STEEL_S355
         drone_body_id: -1i32
         payload_body_id: -1i32
+        led_body_id: -1i32
+        heater_body_id: -1i32
+        heater_enabled: false
+        trebuchet_arm_id: -1i32
+        trebuchet_boulder_id: -1i32
+        trebuchet_fired: false
+        strike_mission_active: false
+        strike_mission_t: 0.0
+        truck_body_id: -1i32
+        truck_drive_on: false
+        bunker_first_id: -1i32
+        bunker_last_id: -1i32
         circuit_tick_substeps: 2u32
         step_count: 0u64
     }
 }
 
-/// 1. OPEN CRUCIBLE: Unrestricted proving ground with masonry tower, steel beam, STL part & live thermal coil.
+/// 1. OPEN CRUCIBLE: Unrestricted proving ground with brick column, CAD STL parts & controllable thermal solder rig.
 priv fn build_open_crucible() -> CrucibleSession {
-    let s = base_session(.OpenCrucible, "Open Proving Ground", "Build, import STLs, wire PCBs, and test any material freely.")
-    // Mortared red clay brick pillar (left)
+    let s = base_session(.OpenCrucible, "Open Proving Ground", "Build, import STLs, weld parts, heat solder, and test any material freely.")
+
+    // Mortared red clay brick pillar (left, flush stacking, 0 Step-1 fractures)
     let prev: Option<u32> = .None
     for k in 0..6u64 {
         let y = 0.20 + k.to_f64() * 0.40
-        let b = s.physics.spawn_body("brick_${k}", crucible_materials.MAT_CLAY_BRICK, .Box { half: math.DVec3.new(0.45, 0.20, 0.28) }, math.DVec3.new(-2.4, y, 0.0), math.DQuat.IDENTITY, false, s.reg)
+        let b = s.physics.spawn_body("brick_${k}", crucible_materials.MAT_CLAY_BRICK, .Box { half: math.DVec3.new(0.45, 0.20, 0.28) }, math.DVec3.new(-2.35, y, 0.0), math.DQuat.IDENTITY, false, s.reg)
         if prev is .Some(p) {
-            let _ = s.physics.add_weld_joint(p, b, math.DVec3.new(-2.4, y - 0.20, 0.0), crucible_materials.MAT_LIME_MORTAR, 0.5)
+            let _ = s.physics.add_weld_joint_normal(p, b, math.DVec3.new(-2.35, y - 0.20, 0.0), math.DVec3.Y, crucible_materials.MAT_LIME_MORTAR, 0.50)
         }
         prev = .Some(b)
     }
-    // Ingested procedural STL Structural Steel I-beam (center)
-    let ibeam_bytes = crucible_stl.make_ibeam_stl_bytes(2.6, 0.36, 0.22, 0.03, 0.02)
-    let _ = s.import_stl_bytes("stl_steel_ibeam", ibeam_bytes.view_of(), crucible_materials.MAT_STEEL_S355, math.DVec3.new(0.3, 0.55, 0.0), 1.0)
-    // Copper heatsink & hot Nichrome Joule bar (right)
-    let cu = s.physics.spawn_body("copper_block", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.new(0.35, 0.30, 0.35) }, math.DVec3.new(2.6, 0.30, 0.0), math.DQuat.IDENTITY, false, s.reg)
-    let hot = s.physics.spawn_body("nichrome_heater", crucible_materials.MAT_NICHROME, .Box { half: math.DVec3.new(0.28, 0.14, 0.28) }, math.DVec3.new(2.6, 0.74, 0.0), math.DQuat.IDENTITY, false, s.reg)
-    let _ = s.physics.add_weld_joint(cu, hot, math.DVec3.new(2.6, 0.60, 0.0), crucible_materials.MAT_SOLDER_SAC305, 0.25)
-    s.physics.bodies[hot.to_u64()].temp_k = 1380.0
-    // Carbon fiber dome specimen
-    let _ = s.physics.spawn_body("carbon_sphere", crucible_materials.MAT_CARBON_FIBER, .Sphere { radius: 0.42 }, math.DVec3.new(0.4, 0.42, 1.8), math.DQuat.IDENTITY, false, s.reg)
+
+    // Ingested procedural STL Structural Steel I-beam (center, resting near ground)
+    let ibeam_bytes = crucible_stl.make_ibeam_stl_bytes(2.6, 0.38, 0.24, 0.036, 0.024)
+    let _ = s.import_stl_bytes("steel_ibeam_stl", ibeam_bytes.view_of(), crucible_materials.MAT_STEEL_S355, math.DVec3.new(0.25, 0.19, 0.0), 1.0)
+
+    // Ingested procedural STL Brass Spur Gear (foreground left-center)
+    let gear_bytes = crucible_stl.make_spur_gear_stl_bytes(0.46, 0.16, 12u32)
+    let _ = s.import_stl_bytes("brass_gear_stl", gear_bytes.view_of(), crucible_materials.MAT_GOLD, math.DVec3.new(-0.95, 0.08, 1.55), 1.0)
+
+    // Gleaming Machined Titanium Sphere (foreground center-right)
+    let _ = s.physics.spawn_body("titanium_sphere", crucible_materials.MAT_TITANIUM_6AL4V, .Sphere { radius: 0.40 }, math.DVec3.new(0.75, 0.40, 1.55), math.DQuat.IDENTITY, false, s.reg)
+
+    // Copper heatsink & controllable Nichrome heater bonded with SAC305 solder (starts warm at 340 K -> toggle Heater ON to melt solder at 490 K!)
+    let cu = s.physics.spawn_body("copper_base", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.new(0.36, 0.28, 0.36) }, math.DVec3.new(2.55, 0.28, 0.0), math.DQuat.IDENTITY, false, s.reg)
+    let hot = s.physics.spawn_body("nichrome_coil", crucible_materials.MAT_NICHROME, .Box { half: math.DVec3.new(0.28, 0.14, 0.28) }, math.DVec3.new(2.55, 0.70, 0.0), math.DQuat.IDENTITY, false, s.reg)
+    let _ = s.physics.add_weld_joint_normal(cu, hot, math.DVec3.new(2.55, 0.56, 0.0), math.DVec3.Y, crucible_materials.MAT_SOLDER_SAC305, 0.25)
+    s.physics.bodies[hot.to_u64()].temp_k = 340.0
+    s.heater_body_id = hot.to_i32()
+    s.heater_enabled = false
+
+    // Aluminum Finned Heatsink STL sitting on the copper block side
+    let hs_bytes = crucible_stl.make_heatsink_stl_bytes(0.72, 0.44, 0.24, 6u32)
+    let _ = s.import_stl_bytes("al_heatsink_stl", hs_bytes.view_of(), crucible_materials.MAT_ALUMINUM_6061, math.DVec3.new(2.55, 0.12, 1.45), 1.0)
+
+    s.selected_body_id = -1i32
     s
 }
 
-/// 2. CIRCUIT FOUNDRY: Multi-layer 2D/3D PCB lab bench with routed copper traces, LiPo, MOSFET, LED, fuse & thermal probe.
+/// 2. CIRCUIT FOUNDRY: Multi-part 2D/3D PCB lab bench with active PWM, pulsing glowing LED, finned resistor, capacitor, inductor & dual-channel oscilloscope!
 priv fn build_circuit_foundry() -> CrucibleSession {
-    let s = base_session(.CircuitFoundry, "PCB Thermal & Fuse Protection", "Inspect live voltages, Joule heating & trace fusing on a 2-layer FR-4 PCB.")
-    // Lab aluminum workbench slab
-    let bench = s.physics.spawn_body("esd_bench", crucible_materials.MAT_ALUMINUM_6061, .Box { half: math.DVec3.new(1.8, 0.08, 1.1) }, math.DVec3.new(0.0, 0.08, 0.0), math.DQuat.IDENTITY, true, s.reg)
-    // Design a 2-layer FR-4 PCB (scaled up visually on bench for crisp 3D inspection)
-    let board = crucible_electronics.PcbBoard.new("Crucible Power & Driver PCB v1", 160.0, 100.0, 2.4)
-    let t0 = board.add_trace(1u32, 2u32, .Top, 18.0, 25.0, 75.0, 25.0, 1.4, 1.0)
-    let t1 = board.add_trace(2u32, 3u32, .Top, 75.0, 25.0, 128.0, 25.0, 0.35, 1.0)
-    let t2 = board.add_trace(3u32, 0u32, .Bottom, 128.0, 25.0, 128.0, 78.0, 1.2, 1.0)
-    let t3 = board.add_trace(2u32, 4u32, .Top, 75.0, 25.0, 75.0, 76.0, 0.8, 1.0)
-    board.add_via(75.0, 25.0, 0.4, .Top, .Bottom, 2u32)
-    board.add_via(128.0, 25.0, 0.4, .Top, .Bottom, 3u32)
-    board.add_footprint("BAT1", "4S LiPo 16.8V", 20.0, 50.0, 24.0, 38.0, 16.0, .Top, 0i32)
-    board.add_footprint("F1", "SMD 10A Fuse", 56.0, 25.0, 12.0, 6.0, 4.0, .Top, 1i32)
-    board.add_footprint("R1", "2.2 Ohm Power", 104.0, 25.0, 16.0, 8.0, 6.0, .Top, 2i32)
-    board.add_footprint("Q1", "Power N-MOSFET", 128.0, 52.0, 12.0, 12.0, 5.0, .Top, 3i32)
-    board.add_footprint("D1", "Status LED", 75.0, 76.0, 8.0, 8.0, 5.0, .Top, 4i32)
+    let s = base_session(.CircuitFoundry, "PCB Thermal & Fuse Protection", "Drive PWM, inject a short circuit, watch copper traces heat, and trip fuse F1.")
+    // Lab anodized aluminum bench slab
+    let _ = s.physics.spawn_body("esd_bench", crucible_materials.MAT_ALUMINUM_6061, .Box { half: math.DVec3.new(2.1, 0.08, 1.25) }, math.DVec3.new(0.0, 0.08, 0.0), math.DQuat.IDENTITY, true, s.reg)
 
-    // Physical 3D extruded FR-4 PCB & 3D SMD/through-hole components (10x bench showcase scale for clear macro view)
-    let pcb_body = s.physics.spawn_body("pcb_fr4", crucible_materials.MAT_FR4_PCB, .Box { half: math.DVec3.new(1.2, 0.04, 0.75) }, math.DVec3.new(0.0, 0.22, 0.0), math.DQuat.IDENTITY, true, s.reg)
-    let bat_body = s.physics.spawn_body("BAT1_4S", crucible_materials.MAT_LIPO_CELL, .Box { half: math.DVec3.new(0.28, 0.16, 0.42) }, math.DVec3.new(-0.82, 0.42, 0.0), math.DQuat.IDENTITY, true, s.reg)
-    let fuse_body = s.physics.spawn_body("F1_Fuse", crucible_materials.MAT_ALUMINA_CERAMIC, .Box { half: math.DVec3.new(0.14, 0.07, 0.08) }, math.DVec3.new(-0.28, 0.33, -0.32), math.DQuat.IDENTITY, true, s.reg)
-    let res_body = s.physics.spawn_body("R1_Power", crucible_materials.MAT_NICHROME, .Box { half: math.DVec3.new(0.22, 0.09, 0.10) }, math.DVec3.new(0.26, 0.35, -0.32), math.DQuat.IDENTITY, true, s.reg)
-    let fet_body = s.physics.spawn_body("Q1_MOSFET", crucible_materials.MAT_ABS, .Box { half: math.DVec3.new(0.15, 0.08, 0.15) }, math.DVec3.new(0.76, 0.34, 0.06), math.DQuat.IDENTITY, true, s.reg)
-    let led_body = s.physics.spawn_body("D1_LED", crucible_materials.MAT_ACRYLIC, .Sphere { radius: 0.11 }, math.DVec3.new(0.05, 0.37, 0.38), math.DQuat.IDENTITY, true, s.reg)
-    // Copper trace rails visualized in 3D right on top of the FR-4 board!
-    let _ = s.physics.spawn_body("cu_trace_bus", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.new(0.78, 0.012, 0.035) }, math.DVec3.new(-0.02, 0.27, -0.32), math.DQuat.IDENTITY, true, s.reg)
-    let _ = s.physics.spawn_body("cu_trace_ret", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.new(0.035, 0.012, 0.36) }, math.DVec3.new(0.76, 0.27, 0.04), math.DQuat.IDENTITY, true, s.reg)
-    let _ = bench
-    let _ = pcb_body
+    // 2-layer FR-4 PCB layout (160 x 100 mm logical coordinates)
+    let board = crucible_electronics.PcbBoard.new("Crucible Power & Driver PCB v2", 160.0, 100.0, 2.4)
+    let t0 = board.add_trace(2u32, 3u32, .Top, 36.0, 26.0, 56.0, 26.0, 2.2, 1.0)
+    let t1 = board.add_trace(4u32, 5u32, .Top, 68.0, 26.0, 102.0, 26.0, 0.85, 1.0)
+    let t2 = board.add_trace(5u32, 6u32, .Top, 102.0, 26.0, 102.0, 54.0, 1.4, 1.0)
+    let t3 = board.add_trace(6u32, 7u32, .Bottom, 102.0, 54.0, 132.0, 52.0, 1.4, 1.0)
+    let t4 = board.add_trace(7u32, 0u32, .Bottom, 132.0, 52.0, 132.0, 82.0, 1.8, 1.0)
+    board.add_via(56.0, 26.0, 0.5, .Top, .Bottom, 3u32)
+    board.add_via(102.0, 26.0, 0.5, .Top, .Bottom, 5u32)
+    board.add_via(132.0, 52.0, 0.5, .Top, .Bottom, 7u32)
+    board.add_via(102.0, 54.0, 0.5, .Top, .Bottom, 6u32)
+    board.add_footprint("BAT1", "4S LiPo 16.6V", 22.0, 50.0, 22.0, 40.0, 18.0, .Top, 0i32)
+    board.add_footprint("SW1", "Power SW", 36.0, 26.0, 12.0, 8.0, 6.0, .Top, 1i32)
+    board.add_footprint("F1", "15A Fuse", 62.0, 26.0, 14.0, 8.0, 5.0, .Top, 3i32)
+    board.add_footprint("R1", "6.8 Ohm 45W", 118.0, 32.0, 22.0, 11.0, 8.0, .Top, 7i32)
+    board.add_footprint("L1", "45mH Choke", 92.0, 54.0, 16.0, 16.0, 9.0, .Top, 6i32)
+    board.add_footprint("Q1", "Power MOSFET", 132.0, 52.0, 16.0, 14.0, 6.0, .Top, 9i32)
+    board.add_footprint("C1", "470uF 35V", 48.0, 68.0, 13.0, 13.0, 12.0, .Top, 5i32)
+    board.add_footprint("D1", "Status LED", 74.0, 74.0, 10.0, 10.0, 7.0, .Top, 10i32)
+    board.add_footprint("D_FLY", "Flyback", 116.0, 68.0, 10.0, 6.0, 4.0, .Top, 8i32)
 
-    // Wire real MNA circuit (nodes: 0=GND, 1=VBAT, 2=POST_FUSE, 3=LOAD_MID, 4=LED_NODE, 5=GATE_5V)
-    s.circuits = crucible_electronics.CircuitWorld.new(6u32)
+    // Extruded FR-4 PCB body (clean macro showcase scale)
+    let _ = s.physics.spawn_body("pcb_fr4", crucible_materials.MAT_FR4_PCB, .Box { half: math.DVec3.new(1.42, 0.042, 0.88) }, math.DVec3.new(0.0, 0.21, 0.0), math.DQuat.IDENTITY, true, s.reg)
+    // Brass corner standoffs
+    let sx_arr: [f64; 2] = [-1.28, 1.28]
+    let sz_arr: [f64; 2] = [-0.74, 0.74]
+    for xi in 0..2u64 {
+        for zi in 0..2u64 {
+            let _ = s.physics.spawn_body("standoff_${xi}_${zi}", crucible_materials.MAT_GOLD, .Cylinder { radius: 0.045, half_height: 0.03 }, math.DVec3.new(sx_arr[xi], 0.165, sz_arr[zi]), math.DQuat.IDENTITY, true, s.reg)
+        }
+    }
+
+    // Detailed multi-part 3D SMD / through-hole components
+    let bat_body = s.physics.spawn_body("BAT1_4S", crucible_materials.MAT_LIPO_CELL, .Box { half: math.DVec3.new(0.28, 0.16, 0.44) }, math.DVec3.new(-0.96, 0.41, 0.0), math.DQuat.IDENTITY, true, s.reg)
+    let sw_body = s.physics.spawn_body("SW1_Main", crucible_materials.MAT_ALUMINUM_6061, .Box { half: math.DVec3.new(0.09, 0.075, 0.065) }, math.DVec3.new(-0.74, 0.325, -0.38), math.DQuat.IDENTITY, true, s.reg)
+    // F1 Fuse: ceramic body + twin silver endcaps
+    let fuse_body = s.physics.spawn_body("F1_Fuse", crucible_materials.MAT_ALUMINA_CERAMIC, .Box { half: math.DVec3.new(0.11, 0.065, 0.07) }, math.DVec3.new(-0.40, 0.315, -0.38), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("F1_cap_l", crucible_materials.MAT_STAINLESS_304, .Box { half: math.DVec3.new(0.032, 0.070, 0.075) }, math.DVec3.new(-0.52, 0.315, -0.38), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("F1_cap_r", crucible_materials.MAT_STAINLESS_304, .Box { half: math.DVec3.new(0.032, 0.070, 0.075) }, math.DVec3.new(-0.28, 0.315, -0.38), math.DQuat.IDENTITY, true, s.reg)
+    // R1 Power Resistor: finned heatsink STL + Nichrome core
+    let hs_res = crucible_stl.make_heatsink_stl_bytes(0.46, 0.24, 0.18, 5u32)
+    let res_opt = s.import_stl_bytes("R1_Power", hs_res.view_of(), crucible_materials.MAT_NICHROME, math.DVec3.new(0.22, 0.34, -0.38), 1.0)
+    let res_body = match res_opt {
+        .Ok(id) => {
+            s.physics.bodies[id.to_u64()].is_static = true
+            s.physics.bodies[id.to_u64()].inv_mass = 0.0
+            s.physics.bodies[id.to_u64()].inv_inertia_local = math.DVec3.ZERO
+            id
+        }
+        .Err(_) => fuse_body
+    }
+    // Q1 Power N-MOSFET + aluminum tab heatsink
+    let fet_body = s.physics.spawn_body("Q1_MOSFET", crucible_materials.MAT_ABS, .Box { half: math.DVec3.new(0.15, 0.08, 0.16) }, math.DVec3.new(0.86, 0.33, 0.04), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("Q1_tab", crucible_materials.MAT_ALUMINUM_6061, .Box { half: math.DVec3.new(0.025, 0.16, 0.16) }, math.DVec3.new(1.01, 0.41, 0.04), math.DQuat.IDENTITY, true, s.reg)
+    // C1 Electrolytic Capacitor (dark polymer cylinder + brushed aluminum vent cap)
+    let cap_body = s.physics.spawn_body("C1_470uF", crucible_materials.MAT_ABS, .Cylinder { radius: 0.125, half_height: 0.18 }, math.DVec3.new(-0.56, 0.43, 0.32), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("C1_cap_top", crucible_materials.MAT_ALUMINUM_6061, .Cylinder { radius: 0.118, half_height: 0.014 }, math.DVec3.new(-0.56, 0.615, 0.32), math.DQuat.IDENTITY, true, s.reg)
+    // L1 Copper Wirewound Choke Inductor
+    let ind_body = s.physics.spawn_body("L1_Choke", crucible_materials.MAT_COPPER, .Cylinder { radius: 0.145, half_height: 0.09 }, math.DVec3.new(0.22, 0.34, 0.06), math.DQuat.IDENTITY, true, s.reg)
+    // D1 Neat Emerald Status LED Dome (driven live by MNA PWM current)
+    let led_body = s.physics.spawn_body("D1_LED", crucible_materials.MAT_ACRYLIC, .Sphere { radius: 0.075 }, math.DVec3.new(-0.08, 0.33, 0.42), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("D1_bezel", crucible_materials.MAT_STAINLESS_304, .Cylinder { radius: 0.082, half_height: 0.015 }, math.DVec3.new(-0.08, 0.265, 0.42), math.DQuat.IDENTITY, true, s.reg)
+    s.led_body_id = led_body.to_i32()
+    // D_FLY Schottky flyback diode body
+    let dfly_body = s.physics.spawn_body("D_FLY", crucible_materials.MAT_ABS, .Box { half: math.DVec3.new(0.085, 0.038, 0.045) }, math.DVec3.new(0.54, 0.29, 0.36), math.DQuat.IDENTITY, true, s.reg)
+
+    // 3D Extruded Copper Trace Rails & Gold Plated Vias on PCB top surface
+    let _ = s.physics.spawn_body("cu_rail_1", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.new(0.32, 0.012, 0.036) }, math.DVec3.new(-0.62, 0.262, -0.38), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("cu_rail_2", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.new(0.55, 0.012, 0.026) }, math.DVec3.new(0.28, 0.262, -0.38), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("cu_rail_3", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.new(0.034, 0.012, 0.30) }, math.DVec3.new(0.86, 0.262, -0.09), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("cu_rail_4", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.new(0.24, 0.012, 0.024) }, math.DVec3.new(-0.32, 0.262, 0.42), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("via_gold_1", crucible_materials.MAT_GOLD, .Cylinder { radius: 0.035, half_height: 0.015 }, math.DVec3.new(-0.22, 0.262, -0.38), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("via_gold_2", crucible_materials.MAT_GOLD, .Cylinder { radius: 0.035, half_height: 0.015 }, math.DVec3.new(0.86, 0.262, -0.38), math.DQuat.IDENTITY, true, s.reg)
+
+    // Wire 9-node real MNA circuit:
+    // 0=GND, 1=BAT_POS, 2=SW_OUT, 3=POST_TR0, 4=FUSE_OUT, 5=LOAD_BUS, 6=RL_MID, 7=MOSFET_DRAIN, 8=GATE_PWM
+    s.circuits = crucible_electronics.CircuitWorld.new(9u32)
     s.circuits.boards.push(move board)
-    s.circuits.osc_probe_node = 3u32
-    s.circuits.set_forced_voltage(5u32, 5.0)
+    s.circuits.osc_probe_node = 7u32
+    s.circuits.gate_node = 8u32
+    s.circuits.fault_node_a = 5u32
+    s.circuits.fault_node_b = 0u32
+    s.circuits.gate_mode = 2u8 // Active PWM Square Wave right on launch -> animated scope & pulsing LED!
+    s.circuits.pwm_freq_hz = 2.6
+    s.circuits.pwm_duty = 0.62
+    s.circuits.power_switch_on = true
+
     let _ = s.circuits.add_component("BAT1", 1u32, 0u32, .LiPoBattery { cells: 4u32, capacity_mah: 2200.0, soc: 0.96, esr_ohm: 0.04 }, bat_body.to_i32())
-    let _ = s.circuits.add_component("TR0", 1u32, 2u32, .PcbTraceLink { board_idx: 0u32, trace_idx: t0 }, fuse_body.to_i32())
-    let _ = s.circuits.add_component("F1", 2u32, 3u32, .Fuse { r_ohm: 0.02, rating_a: 12.0, i2t_limit: 80.0, i2t_accum: 0.0 }, fuse_body.to_i32())
-    let _ = s.circuits.add_component("R1", 3u32, 4u32, .Resistor { r_ohm: 2.2, max_power_w: 25.0 }, res_body.to_i32())
-    let _ = s.circuits.add_component("Q1", 4u32, 0u32, .MosfetN { gate_net: 5u32, v_th: 2.0, r_ds_on: 0.03, max_i: 40.0 }, fet_body.to_i32())
-    let _ = s.circuits.add_component("D1", 2u32, 0u32, .DiodeLed { v_fwd: 2.1, r_on: 470.0, max_i: 0.05, color_r: 0.1, color_g: 1.0, color_b: 0.4 }, led_body.to_i32())
-    let _ = t1; let _ = t2; let _ = t3
-    s.physics.bodies[res_body.to_u64()].temp_k = 520.0
+    let _ = s.circuits.add_component("SW1", 1u32, 2u32, .Switch { closed: true, r_on: 0.015 }, sw_body.to_i32())
+    let _ = s.circuits.add_component("TR0", 2u32, 3u32, .PcbTraceLink { board_idx: 0u32, trace_idx: t0 }, -1i32)
+    let _ = s.circuits.add_component("F1", 3u32, 4u32, .Fuse { r_ohm: 0.02, rating_a: 15.0, i2t_limit: 65.0, i2t_accum: 0.0 }, fuse_body.to_i32())
+    let _ = s.circuits.add_component("TR1", 4u32, 5u32, .PcbTraceLink { board_idx: 0u32, trace_idx: t1 }, -1i32)
+    let _ = s.circuits.add_component("C1", 5u32, 0u32, .Capacitor { c_farad: 0.00047, prev_v: 16.4, max_v: 35.0 }, cap_body.to_i32())
+    let _ = s.circuits.add_component("L1", 5u32, 6u32, .Inductor { l_henry: 0.045, prev_i: 0.0 }, ind_body.to_i32())
+    let _ = s.circuits.add_component("R1", 6u32, 7u32, .Resistor { r_ohm: 6.8, max_power_w: 45.0 }, res_body.to_i32())
+    let _ = s.circuits.add_component("D_FLY", 7u32, 5u32, .DiodeLed { v_fwd: 0.7, r_on: 0.8, max_i: 8.0, color_r: 0.9, color_g: 0.3, color_b: 0.1 }, dfly_body.to_i32())
+    let _ = s.circuits.add_component("Q1", 7u32, 0u32, .MosfetN { gate_net: 8u32, v_th: 2.0, r_ds_on: 0.03, max_i: 45.0 }, fet_body.to_i32())
+    let _ = s.circuits.add_component("D1", 5u32, 7u32, .DiodeLed { v_fwd: 2.1, r_on: 420.0, max_i: 0.05, color_r: 0.12, color_g: 1.0, color_b: 0.42 }, led_body.to_i32())
+    let _ = t2; let _ = t3; let _ = t4
+    s.selected_body_id = -1i32
     s
 }
 
-priv fn MAT_CERAMIC_OR_ALUMINA() -> u32 { crucible_materials.MAT_ALUMINA_CERAMIC }
-
-/// 3. SPAN WORKS: 16m Steel S355 Warren truss bridge with concrete piers, wind gusts & rolling heavy load!
+/// 3. SPAN WORKS: True 12m Steel S355 Warren Truss Bridge with diagonal web struts, overhead bracing, concrete piers & wheeled 4-ton test truck!
 priv fn build_span_works() -> CrucibleSession {
-    let s = base_session(.SpanWorks, "Warren Truss Wind & Vehicle Load", "Support a 4-ton rolling load across a 14m steel truss under 12 m/s crosswind.")
-    s.aero.wind = crucible_aero_blast.WindConfig { base_wind: math.DVec3.new(0.0, 0.0, 12.0), gust_amplitude: 4.5, turbulence_freq: 0.8, sea_level_density: 1.225, enabled: true }
+    let s = base_session(.SpanWorks, "Warren Truss Wind & Vehicle Load", "Drive a 4-ton wheeled truck across a true diagonal Warren truss under crosswind.")
+    s.aero.wind = crucible_aero_blast.WindConfig { base_wind: math.DVec3.new(0.0, 0.0, 12.0), gust_amplitude: 4.0, turbulence_freq: 0.75, sea_level_density: 1.225, enabled: true }
 
-    // Left & right reinforced concrete canyon abutments
-    let pier_l = s.physics.spawn_body("pier_left", crucible_materials.MAT_REINFORCED_CONCRETE, .Box { half: math.DVec3.new(1.2, 1.5, 1.6) }, math.DVec3.new(-7.0, 1.5, 0.0), math.DQuat.IDENTITY, true, s.reg)
-    let pier_r = s.physics.spawn_body("pier_right", crucible_materials.MAT_REINFORCED_CONCRETE, .Box { half: math.DVec3.new(1.2, 1.5, 1.6) }, math.DVec3.new(7.0, 1.5, 0.0), math.DQuat.IDENTITY, true, s.reg)
+    // Left & right reinforced concrete canyon abutments (top y = 3.00, inner faces flush at x = ±6.00)
+    let pier_l = s.physics.spawn_body("pier_left", crucible_materials.MAT_REINFORCED_CONCRETE, .Box { half: math.DVec3.new(1.2, 1.5, 1.6) }, math.DVec3.new(-7.2, 1.5, 0.0), math.DQuat.IDENTITY, true, s.reg)
+    let pier_r = s.physics.spawn_body("pier_right", crucible_materials.MAT_REINFORCED_CONCRETE, .Box { half: math.DVec3.new(1.2, 1.5, 1.6) }, math.DVec3.new(7.2, 1.5, 0.0), math.DQuat.IDENTITY, true, s.reg)
 
-    // 6-bay roadway deck slabs welded end-to-end across the 12m span
+    // 6-bay roadway steel deck slabs welded end-to-end (x in [-6, +6], top at y = 3.14)
     let prev_deck = pier_l
     let deck_ids: Vec<u32> = []
     for k in 0..6u64 {
         let x = -5.0 + k.to_f64() * 2.0
         let d = s.physics.spawn_body("deck_${k}", crucible_materials.MAT_STEEL_S355, .Box { half: math.DVec3.new(1.0, 0.14, 1.25) }, math.DVec3.new(x, 3.0, 0.0), math.DQuat.IDENTITY, false, s.reg)
-        let _ = s.physics.add_weld_joint(prev_deck, d, math.DVec3.new(x - 1.0, 3.0, 0.0), crucible_materials.MAT_STEEL_S355, 0.35)
+        let _ = s.physics.add_weld_joint_normal(prev_deck, d, math.DVec3.new(x - 1.0, 3.0, 0.0), math.DVec3.X, crucible_materials.MAT_STEEL_S355, 0.012)
         deck_ids.push(d)
         prev_deck = d
     }
-    let _ = s.physics.add_weld_joint(prev_deck, pier_r, math.DVec3.new(6.0, 3.0, 0.0), crucible_materials.MAT_STEEL_S355, 0.35)
+    let _ = s.physics.add_weld_joint_normal(prev_deck, pier_r, math.DVec3.new(6.0, 3.0, 0.0), math.DVec3.X, crucible_materials.MAT_STEEL_S355, 0.012)
 
-    // Upper steel truss chords & vertical posts on both sides (+Z and -Z)
+    // True Warren Truss on both sides (+Z / -Z): flush vertical posts, no-overhang upper chords (-4..+4), node-to-node diagonals & rakers!
     let z_sides: [f64; 2] = [-1.18, 1.18]
+    let top_nodes_l: Vec<u32> = []
+    let top_nodes_r: Vec<u32> = []
+    let post_nodes_l: Vec<u32> = []
+    let post_nodes_r: Vec<u32> = []
+    let diag_ang: f64 = 0.759762
     for si in 0..2u64 {
         let z = z_sides[si]
-        let prev_top: Option<u32> = .None
+        let post_first: u32 = 0u32
+        let post_last: u32 = 0u32
         for k in 0..5u64 {
             let x = -4.0 + k.to_f64() * 2.0
-            let post = s.physics.spawn_body("post_${si}_${k}", crucible_materials.MAT_STEEL_S355, .Box { half: math.DVec3.new(0.11, 0.95, 0.11) }, math.DVec3.new(x, 4.05, z), math.DQuat.IDENTITY, false, s.reg)
-            let _ = s.physics.add_weld_joint(deck_ids[k], post, math.DVec3.new(x, 3.12, z), crucible_materials.MAT_STEEL_S355, 0.08)
-            let top = s.physics.spawn_body("chord_${si}_${k}", crucible_materials.MAT_STEEL_S355, .Box { half: math.DVec3.new(1.0, 0.11, 0.11) }, math.DVec3.new(x, 5.05, z), math.DQuat.IDENTITY, false, s.reg)
-            let _ = s.physics.add_weld_joint(post, top, math.DVec3.new(x, 4.95, z), crucible_materials.MAT_STEEL_S355, 0.08)
+            let post = s.physics.spawn_body("post_${si}_${k}", crucible_materials.MAT_STEEL_S355, .Box { half: math.DVec3.new(0.10, 0.95, 0.10) }, math.DVec3.new(x, 4.09, z), math.DQuat.IDENTITY, false, s.reg)
+            if k == 0 { post_first = post }
+            if k == 4 { post_last = post }
+            if si == 0 { post_nodes_l.push(post) } else { post_nodes_r.push(post) }
+            let _ = s.physics.add_weld_joint_normal(deck_ids[k], post, math.DVec3.new(x, 3.14, z), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.008)
+            let _ = s.physics.add_weld_joint_normal(deck_ids[k + 1], post, math.DVec3.new(x, 3.14, z), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.008)
+        }
+        // 4 upper chord bay segments spanning EXACTLY x in [-4.0, +4.0] (zero overhang!)
+        let prev_top: Option<u32> = .None
+        for b in 0..4u64 {
+            let x_mid = -3.0 + b.to_f64() * 2.0
+            let top = s.physics.spawn_body("chord_${si}_${b}", crucible_materials.MAT_STEEL_S355, .Box { half: math.DVec3.new(1.0, 0.10, 0.10) }, math.DVec3.new(x_mid, 5.14, z), math.DQuat.IDENTITY, false, s.reg)
+            let pl = if si == 0 { post_nodes_l[b] } else { post_nodes_r[b] }
+            let pr = if si == 0 { post_nodes_l[b + 1] } else { post_nodes_r[b + 1] }
+            let _ = s.physics.add_weld_joint_normal(pl, top, math.DVec3.new(x_mid - 1.0, 5.04, z), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.006)
+            let _ = s.physics.add_weld_joint_normal(pr, top, math.DVec3.new(x_mid + 1.0, 5.04, z), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.006)
             if prev_top is .Some(pt) {
-                let _ = s.physics.add_weld_joint(pt, top, math.DVec3.new(x - 1.0, 5.05, z), crucible_materials.MAT_STEEL_S355, 0.08)
+                let _ = s.physics.add_weld_joint_normal(pt, top, math.DVec3.new(x_mid - 1.0, 5.14, z), math.DVec3.X, crucible_materials.MAT_STEEL_S355, 0.006)
             }
+            if si == 0 { top_nodes_l.push(top) } else { top_nodes_r.push(top) }
             prev_top = .Some(top)
         }
+        // Node-to-node diagonal Warren web struts across bays (1.32 half-length closes every bay joint cleanly!)
+        for b in 0..4u64 {
+            let x_mid = -3.0 + b.to_f64() * 2.0
+            let sign: f64 = if (b % 2) == 0 { 1.0 } else { -1.0 }
+            let q = math.DQuat.from_rotation_z(sign * diag_ang)
+            let diag = s.physics.spawn_body("diag_${si}_${b}", crucible_materials.MAT_STEEL_S355, .Box { half: math.DVec3.new(1.32, 0.075, 0.075) }, math.DVec3.new(x_mid, 4.09, z), q, false, s.reg)
+            let _ = s.physics.add_weld_joint_normal(deck_ids[b + 1], diag, math.DVec3.new(x_mid, 3.24, z), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.006)
+            let top_ref = if si == 0 { top_nodes_l[b] } else { top_nodes_r[b] }
+            let _ = s.physics.add_weld_joint_normal(top_ref, diag, math.DVec3.new(x_mid, 5.04, z), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.005)
+        }
+        // End portal rakers anchoring (-6.0, 3.14) -> (-4.0, 5.04) and (+6.0, 3.14) -> (+4.0, 5.04)
+        let raker_l = s.physics.spawn_body("raker_l_${si}", crucible_materials.MAT_STEEL_S355, .Box { half: math.DVec3.new(1.34, 0.09, 0.09) }, math.DVec3.new(-5.0, 4.09, z), math.DQuat.from_rotation_z(diag_ang), false, s.reg)
+        let _ = s.physics.add_weld_joint_normal(pier_l, raker_l, math.DVec3.new(-5.95, 3.12, z), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.012)
+        let _ = s.physics.add_weld_joint_normal(deck_ids[0], raker_l, math.DVec3.new(-5.6, 3.16, z), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.010)
+        let _ = s.physics.add_weld_joint_normal(post_first, raker_l, math.DVec3.new(-4.0, 5.02, z), math.DVec3.X, crucible_materials.MAT_STEEL_S355, 0.010)
+        let raker_r = s.physics.spawn_body("raker_r_${si}", crucible_materials.MAT_STEEL_S355, .Box { half: math.DVec3.new(1.34, 0.09, 0.09) }, math.DVec3.new(5.0, 4.09, z), math.DQuat.from_rotation_z(-diag_ang), false, s.reg)
+        let _ = s.physics.add_weld_joint_normal(pier_r, raker_r, math.DVec3.new(5.95, 3.12, z), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.012)
+        let _ = s.physics.add_weld_joint_normal(deck_ids[5], raker_r, math.DVec3.new(5.6, 3.16, z), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.010)
+        let _ = s.physics.add_weld_joint_normal(post_last, raker_r, math.DVec3.new(4.0, 5.02, z), math.DVec3.X, crucible_materials.MAT_STEEL_S355, 0.010)
+        let top_first = if si == 0 { top_nodes_l[0] } else { top_nodes_r[0] }
+        let top_last = if si == 0 { top_nodes_l[3] } else { top_nodes_r[3] }
+        let _ = s.physics.add_weld_joint_normal(top_first, raker_l, math.DVec3.new(-4.0, 5.08, z), math.DVec3.X, crucible_materials.MAT_STEEL_S355, 0.008)
+        let _ = s.physics.add_weld_joint_normal(top_last, raker_r, math.DVec3.new(4.0, 5.08, z), math.DVec3.X, crucible_materials.MAT_STEEL_S355, 0.008)
     }
 
-    // Heavy rolling cast-iron test truck on bridge deck
-    let truck = s.physics.spawn_body("load_truck", crucible_materials.MAT_CAST_IRON, .Box { half: math.DVec3.new(1.05, 0.45, 0.65) }, math.DVec3.new(-3.2, 3.65, 0.0), math.DQuat.IDENTITY, false, s.reg)
-    s.physics.bodies[truck.to_u64()].vel = math.DVec3.new(2.2, 0.0, 0.0)
+    // Overhead lateral wind-bracing crossbars tying -Z and +Z vertical truss posts together!
+    for k in 0..5u64 {
+        let x = -4.0 + k.to_f64() * 2.0
+        let brace = s.physics.spawn_body("wind_brace_${k}", crucible_materials.MAT_STEEL_S355, .Box { half: math.DVec3.new(0.08, 0.08, 1.08) }, math.DVec3.new(x, 5.14, 0.0), math.DQuat.IDENTITY, false, s.reg)
+        let _ = s.physics.add_weld_joint_normal(post_nodes_l[k], brace, math.DVec3.new(x, 5.14, -1.08), math.DVec3.Z, crucible_materials.MAT_STEEL_S355, 0.004)
+        let _ = s.physics.add_weld_joint_normal(post_nodes_r[k], brace, math.DVec3.new(x, 5.14, 1.08), math.DVec3.Z, crucible_materials.MAT_STEEL_S355, 0.004)
+    }
+
+    // Exact 4.0-ton wheeled engineering test truck with motorized axle hinges!
+    let truck_x = -3.8
+    let chassis = s.physics.spawn_body("truck_chassis", crucible_materials.MAT_ALUMINUM_6061, .Box { half: math.DVec3.new(1.05, 0.22, 0.56) }, math.DVec3.new(truck_x, 3.68, 0.0), math.DQuat.IDENTITY, false, s.reg)
+    let c_idx = chassis.to_u64()
+    let c_m = 2700.0
+    s.physics.bodies[c_idx].mass = c_m
+    s.physics.bodies[c_idx].inv_mass = 1.0 / c_m
+    let ci = crucible_physics.shape_inertia_diag(s.physics.bodies[c_idx].shape, c_m)
+    s.physics.bodies[c_idx].inertia_local = ci
+    s.physics.bodies[c_idx].inv_inertia_local = math.DVec3.new(1.0 / ci.x, 1.0 / ci.y, 1.0 / ci.z)
+
+    let cab = s.physics.spawn_body("truck_cab", crucible_materials.MAT_STEEL_S355, .Box { half: math.DVec3.new(0.42, 0.30, 0.50) }, math.DVec3.new(truck_x + 0.52, 4.20, 0.0), math.DQuat.IDENTITY, false, s.reg)
+    let cab_idx = cab.to_u64()
+    let cab_m = 1060.0
+    s.physics.bodies[cab_idx].mass = cab_m
+    s.physics.bodies[cab_idx].inv_mass = 1.0 / cab_m
+    let cabi = crucible_physics.shape_inertia_diag(s.physics.bodies[cab_idx].shape, cab_m)
+    s.physics.bodies[cab_idx].inertia_local = cabi
+    s.physics.bodies[cab_idx].inv_inertia_local = math.DVec3.new(1.0 / cabi.x, 1.0 / cabi.y, 1.0 / cabi.z)
+    let _ = s.physics.add_weld_joint_normal(chassis, cab, math.DVec3.new(truck_x + 0.52, 3.90, 0.0), math.DVec3.Y, crucible_materials.MAT_STEEL_S355, 0.012)
+
+    let w_rot = math.DQuat.from_rotation_x(1.5707963267948966)
+    let wx: [f64; 2] = [-0.68, 0.68]
+    let wz: [f64; 2] = [-0.66, 0.66]
+    for xi in 0..2u64 {
+        for zi in 0..2u64 {
+            let wp = math.DVec3.new(truck_x + wx[xi], 3.44, wz[zi])
+            let wh = s.physics.spawn_body("wheel_${xi}_${zi}", crucible_materials.MAT_NEOPRENE_RUBBER, .Cylinder { radius: 0.28, half_height: 0.10 }, wp, w_rot, false, s.reg)
+            let wi = wh.to_u64()
+            let wm = 60.0
+            s.physics.bodies[wi].mass = wm
+            s.physics.bodies[wi].inv_mass = 1.0 / wm
+            let winert = crucible_physics.shape_inertia_diag(s.physics.bodies[wi].shape, wm)
+            s.physics.bodies[wi].inertia_local = winert
+            s.physics.bodies[wi].inv_inertia_local = math.DVec3.new(1.0 / winert.x, 1.0 / winert.y, 1.0 / winert.z)
+            let _ = s.physics.add_hinge_joint(chassis, wh, wp, math.DVec3.Z, 8.0, 2.0e6)
+        }
+    }
+    s.truck_body_id = chassis.to_i32()
+    s.truck_drive_on = true
+    s.physics.bodies[chassis.to_u64()].vel = math.DVec3.new(1.8, 0.0, 0.0)
+    s.selected_body_id = -1i32
     s
 }
 
-/// 4. CITADEL & SIEGE: Mortared granite & limestone castle keep + counterweight trebuchet + black-powder kegs!
+/// 4. CITADEL & SIEGE: Rock-solid mortared keep wall (0 Step-1 fractures!) + cleared flanking turrets + open twin-leg A-frame trebuchet!
 priv fn build_citadel_siege() -> CrucibleSession {
-    let s = base_session(.CitadelSiege, "Breach the Keep", "Launch granite ordnance from the counterweight trebuchet to fracture the mortared curtain wall.")
-    // Castle curtain wall (4 columns x 5 courses of alternating limestone ashlar & granite)
-    let wall_x: f64 = 4.2
+    let s = base_session(.CitadelSiege, "Breach the Keep", "Fire the counterweight trebuchet to hurl granite ordnance into the mortared curtain wall.")
+    let wall_x: f64 = 4.4
     let cols: u64 = 5
     let rows: u64 = 5
     let wall_grid: Vec<u32> = []
     for r in 0..rows {
         let y = 0.35 + r.to_f64() * 0.70
-        let stagger = if (r % 2) == 1 { 0.32 } else { 0.0 }
+        let stagger = if (r % 2) == 1 { 0.18 } else { -0.18 }
         for c in 0..cols {
             let z = -2.4 + c.to_f64() * 1.2 + stagger
             let mat = if (r + c) % 2 == 0 { crucible_materials.MAT_LIMESTONE } else { crucible_materials.MAT_GRANITE }
@@ -184,99 +360,141 @@ priv fn build_citadel_siege() -> CrucibleSession {
             wall_grid.push(bid)
             if r > 0 {
                 let below = wall_grid[(r - 1) * cols + c]
-                let _ = s.physics.add_weld_joint(below, bid, math.DVec3.new(wall_x, y - 0.35, z), crucible_materials.MAT_LIME_MORTAR, 0.8)
+                let _ = s.physics.add_weld_joint_normal(below, bid, math.DVec3.new(wall_x, y - 0.35, z), math.DVec3.Y, crucible_materials.MAT_LIME_MORTAR, 0.28)
+                // Also weld staggered diagonal neighbor underneath (prevents unjointed corner kicks!)
+                if (r % 2) == 1 && c + 1 < cols {
+                    let diag_r = wall_grid[(r - 1) * cols + (c + 1)]
+                    let _ = s.physics.add_weld_joint_normal(diag_r, bid, math.DVec3.new(wall_x, y - 0.35, z + 0.30), math.DVec3.Y, crucible_materials.MAT_LIME_MORTAR, 0.16)
+                } else if (r % 2) == 0 && c > 0 {
+                    let diag_l = wall_grid[(r - 1) * cols + (c - 1)]
+                    let _ = s.physics.add_weld_joint_normal(diag_l, bid, math.DVec3.new(wall_x, y - 0.35, z - 0.30), math.DVec3.Y, crucible_materials.MAT_LIME_MORTAR, 0.16)
+                }
             }
             if c > 0 {
                 let left = wall_grid[r * cols + (c - 1)]
-                let _ = s.physics.add_weld_joint(left, bid, math.DVec3.new(wall_x, y, z - 0.6), crucible_materials.MAT_LIME_MORTAR, 0.55)
+                let _ = s.physics.add_weld_joint_normal(left, bid, math.DVec3.new(wall_x, y, z - 0.6), math.DVec3.Z, crucible_materials.MAT_LIME_MORTAR, 0.20)
             }
         }
     }
-    // Twin corner battlement turrets
-    let _ = s.physics.spawn_body("turret_n", crucible_materials.MAT_GRANITE, .Cylinder { radius: 0.85, half_height: 2.3 }, math.DVec3.new(wall_x, 2.3, -3.5), math.DQuat.IDENTITY, false, s.reg)
-    let _ = s.physics.spawn_body("turret_s", crucible_materials.MAT_GRANITE, .Cylinder { radius: 0.85, half_height: 2.3 }, math.DVec3.new(wall_x, 2.3, 3.6), math.DQuat.IDENTITY, false, s.reg)
-    // Black powder kegs tucked behind the curtain wall
-    let _ = s.physics.spawn_body("powder_keg", crucible_materials.MAT_BLACK_POWDER, .Cylinder { radius: 0.32, half_height: 0.42 }, math.DVec3.new(wall_x + 1.0, 0.42, 0.0), math.DQuat.IDENTITY, false, s.reg)
 
-    // Counterweight Trebuchet (white oak A-frame + ash throwing arm + heavy cast-iron counterweight + granite boulder)
+    // Flanking corner turrets positioned cleanly OUTSIDE wall extents (wall Z spans [-3.16, +3.16], turrets r=0.85 -> clear at ±4.15!)
+    let _ = s.physics.spawn_body("turret_n", crucible_materials.MAT_GRANITE, .Cylinder { radius: 0.85, half_height: 2.35 }, math.DVec3.new(wall_x, 2.35, -4.15), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("turret_s", crucible_materials.MAT_GRANITE, .Cylinder { radius: 0.85, half_height: 2.35 }, math.DVec3.new(wall_x, 2.35, 4.15), math.DQuat.IDENTITY, true, s.reg)
+    // Black powder kegs tucked safely behind the curtain wall
+    let _ = s.physics.spawn_body("powder_keg", crucible_materials.MAT_BLACK_POWDER, .Cylinder { radius: 0.32, half_height: 0.42 }, math.DVec3.new(wall_x + 1.15, 0.42, 0.0), math.DQuat.IDENTITY, false, s.reg)
+
+    // Open twin-leg White Oak A-Frame Counterweight Trebuchet (zero overlap with counterweight!)
     let treb_x: f64 = -4.2
-    let frame = s.physics.spawn_body("treb_frame", crucible_materials.MAT_WHITE_OAK, .Box { half: math.DVec3.new(1.1, 1.35, 0.75) }, math.DVec3.new(treb_x, 1.35, 0.0), math.DQuat.IDENTITY, true, s.reg)
-    let arm = s.physics.spawn_body("treb_arm", crucible_materials.MAT_ASH_WOOD, .Box { half: math.DVec3.new(2.2, 0.12, 0.12) }, math.DVec3.new(treb_x - 0.5, 2.85, 0.0), math.DQuat.IDENTITY, false, s.reg)
-    let _ = s.physics.add_hinge_joint(frame, arm, math.DVec3.new(treb_x + 0.4, 2.85, 0.0), math.DVec3.Z, 0.4, 5.0e6)
-    let cw = s.physics.spawn_body("treb_counterweight", crucible_materials.MAT_CAST_IRON, .Box { half: math.DVec3.new(0.45, 0.55, 0.45) }, math.DVec3.new(treb_x + 1.5, 2.1, 0.0), math.DQuat.IDENTITY, false, s.reg)
-    let _ = s.physics.add_weld_joint(arm, cw, math.DVec3.new(treb_x + 1.5, 2.75, 0.0), crucible_materials.MAT_WROUGHT_IRON, 0.25)
+    let base_l = s.physics.spawn_body("treb_base_l", crucible_materials.MAT_WHITE_OAK, .Box { half: math.DVec3.new(1.5, 0.14, 0.16) }, math.DVec3.new(treb_x, 0.14, -0.75), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("treb_base_r", crucible_materials.MAT_WHITE_OAK, .Box { half: math.DVec3.new(1.5, 0.14, 0.16) }, math.DVec3.new(treb_x, 0.14, 0.75), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("treb_post_l", crucible_materials.MAT_WHITE_OAK, .Box { half: math.DVec3.new(0.18, 1.38, 0.16) }, math.DVec3.new(treb_x + 0.35, 1.66, -0.75), math.DQuat.IDENTITY, true, s.reg)
+    let _ = s.physics.spawn_body("treb_post_r", crucible_materials.MAT_WHITE_OAK, .Box { half: math.DVec3.new(0.18, 1.38, 0.16) }, math.DVec3.new(treb_x + 0.35, 1.66, 0.75), math.DQuat.IDENTITY, true, s.reg)
+    // Diagonal oak A-frame bracing struts tying upright posts securely to sled rails
+    let _ = s.physics.spawn_body("treb_brace_fl", crucible_materials.MAT_WHITE_OAK, .Box { half: math.DVec3.new(0.11, 1.48, 0.11) }, math.DVec3.new(treb_x + 0.96, 1.48, -0.75), math.DQuat.from_rotation_z(0.42), true, s.reg)
+    let _ = s.physics.spawn_body("treb_brace_fr", crucible_materials.MAT_WHITE_OAK, .Box { half: math.DVec3.new(0.11, 1.48, 0.11) }, math.DVec3.new(treb_x + 0.96, 1.48, 0.75), math.DQuat.from_rotation_z(0.42), true, s.reg)
+    let _ = s.physics.spawn_body("treb_brace_bl", crucible_materials.MAT_WHITE_OAK, .Box { half: math.DVec3.new(0.11, 1.54, 0.11) }, math.DVec3.new(treb_x - 0.38, 1.48, -0.75), math.DQuat.from_rotation_z(-0.52), true, s.reg)
+    let _ = s.physics.spawn_body("treb_brace_br", crucible_materials.MAT_WHITE_OAK, .Box { half: math.DVec3.new(0.11, 1.54, 0.11) }, math.DVec3.new(treb_x - 0.38, 1.48, 0.75), math.DQuat.from_rotation_z(-0.52), true, s.reg)
+    let _ = s.physics.spawn_body("treb_axle", crucible_materials.MAT_WROUGHT_IRON, .Cylinder { radius: 0.08, half_height: 0.92 }, math.DVec3.new(treb_x + 0.35, 2.86, 0.0), math.DQuat.from_rotation_x(1.5707963), true, s.reg)
 
-    // Incoming siege granite boulder already launched on a ballistic arc toward the keep wall!
-    let boulder = s.physics.spawn_body("siege_boulder", crucible_materials.MAT_GRANITE, .Sphere { radius: 0.46 }, math.DVec3.new(-1.2, 3.8, 0.0), math.DQuat.IDENTITY, false, s.reg)
-    s.physics.bodies[boulder.to_u64()].vel = math.DVec3.new(14.5, 3.2, 0.0)
+    let arm = s.physics.spawn_body("treb_arm", crucible_materials.MAT_ASH_WOOD, .Box { half: math.DVec3.new(2.2, 0.12, 0.12) }, math.DVec3.new(treb_x - 0.55, 2.86, 0.0), math.DQuat.from_rotation_z(0.28), false, s.reg)
+    let _ = s.physics.add_hinge_joint(base_l, arm, math.DVec3.new(treb_x + 0.35, 2.86, 0.0), math.DVec3.Z, 1.8, 8.0e6)
+    let cw = s.physics.spawn_body("treb_counterweight", crucible_materials.MAT_CAST_IRON, .Box { half: math.DVec3.new(0.42, 0.48, 0.42) }, math.DVec3.new(treb_x + 1.50, 2.25, 0.0), math.DQuat.IDENTITY, false, s.reg)
+    let _ = s.physics.add_weld_joint_normal(arm, cw, math.DVec3.new(treb_x + 1.50, 2.75, 0.0), math.DVec3.Y, crucible_materials.MAT_WROUGHT_IRON, 0.35)
+    // Visible loaded granite boulder resting on sling cradle pre-fire
+    let boulder = s.physics.spawn_body("siege_boulder", crucible_materials.MAT_GRANITE, .Sphere { radius: 0.44 }, math.DVec3.new(treb_x - 2.35, 2.18, 0.0), math.DQuat.IDENTITY, true, s.reg)
+    s.trebuchet_boulder_id = boulder.to_i32()
+    s.trebuchet_arm_id = arm.to_i32()
+    s.trebuchet_fired = false
+    s.selected_body_id = -1i32
     s
 }
 
-/// Shared builder for a fully wired, physically accurate Quadcopter Drone with custom PCB,
-/// 4S LiPo, 4 brushless ESCs/motors, BEM rotors, and optional armed C4 payload + electric blasting cap!
+/// Shared builder for a high-visibility, physically stable Quadcopter Drone with watertight X-frame STL,
+/// canopy, landing skids, custom PCB, LiPo battery, 4 brushless ESCs/motors, calibrated BEM rotors,
+/// and optional armed C4 payload + electric blasting cap!
 priv fn spawn_wired_quadcopter(
     mut s: CrucibleSession,
     origin: math.DVec3,
     with_c4_payload: bool
 ) {
-    // 1. Carbon-fiber airframe (realistic 4mm carbon plate equivalent ~0.58 kg)
-    let chassis = s.physics.spawn_body("drone_frame", crucible_materials.MAT_CARBON_FIBER, .Box { half: math.DVec3.new(0.15, 0.002, 0.15) }, origin, math.DQuat.IDENTITY, false, s.reg)
+    // 1. Watertight procedural Carbon-Fiber X-Frame STL (scaled visually crisp at 0.62 m wheelbase)
+    let frame_bytes = crucible_stl.make_quad_frame_stl_bytes(0.62, 0.022)
+    let chassis = match s.import_stl_bytes("drone_xframe", frame_bytes.view_of(), crucible_materials.MAT_CARBON_FIBER, origin, 1.0) {
+        .Ok(id) => id
+        .Err(_) => s.physics.spawn_body("drone_frame", crucible_materials.MAT_CARBON_FIBER, .Box { half: math.DVec3.new(0.22, 0.015, 0.22) }, origin, math.DQuat.IDENTITY, false, s.reg)
+    }
+    // Override effective mass to realistic carbon + hardware FPV quadcopter frame (~0.62 kg)
+    let ci = chassis.to_u64()
+    let target_m = 0.62
+    s.physics.bodies[ci].mass = target_m
+    s.physics.bodies[ci].inv_mass = 1.0 / target_m
+    s.physics.bodies[ci].inertia_local = math.DVec3.new(0.018, 0.032, 0.018)
+    s.physics.bodies[ci].inv_inertia_local = math.DVec3.new(1.0 / 0.018, 1.0 / 0.032, 1.0 / 0.018)
     s.drone_body_id = chassis.to_i32()
 
-    // 2. Design & physically extrude the custom Flight Controller + PDB 2-layer PCB right on top of the frame!
+    // High-contrast orange/copper canopy shell & landing skids (for crisp visual silhouette!)
+    let canopy = s.physics.spawn_body("drone_canopy", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.new(0.095, 0.032, 0.115) }, origin.add(math.DVec3.new(0.0, 0.042, 0.0)), math.DQuat.IDENTITY, false, s.reg)
+    s.physics.bodies[canopy.to_u64()].mass = 0.04
+    s.physics.bodies[canopy.to_u64()].inv_mass = 25.0
+    let _ = s.physics.add_weld_joint_normal(chassis, canopy, origin.add(math.DVec3.new(0.0, 0.015, 0.0)), math.DVec3.Y, crucible_materials.MAT_NYLON_6, 0.02)
+
+    // 2. Design & attach compact Flight Controller PCB on top center
     let board = crucible_electronics.PcbBoard.new("Crucible FC-PDB v2", 42.0, 42.0, 1.6)
     let t_pwr = board.add_trace(1u32, 2u32, .Top, 5.0, 21.0, 37.0, 21.0, 18.0, 4.0)
     let _ = board.add_trace(2u32, 0u32, .Bottom, 5.0, 10.0, 37.0, 10.0, 18.0, 4.0)
     board.add_via(21.0, 21.0, 0.4, .Top, .Bottom, 2u32)
-    board.add_footprint("U1", "MCU + 6-DOF IMU", 21.0, 21.0, 10.0, 10.0, 2.0, .Top, -1i32)
-    board.add_footprint("ESC1..4", "4-in-1 60A BLHeli", 21.0, 10.0, 26.0, 8.0, 3.0, .Top, 1i32)
+    board.add_footprint("U1", "MCU + IMU", 21.0, 21.0, 10.0, 10.0, 2.0, .Top, -1i32)
+    board.add_footprint("ESC1..4", "4-in-1 60A", 21.0, 10.0, 26.0, 8.0, 3.0, .Top, 1i32)
     if with_c4_payload {
-        board.add_footprint("Q_FIRE", "Detonator N-MOSFET", 34.0, 34.0, 6.0, 6.0, 2.0, .Top, 6i32)
-        board.add_footprint("J_DET", "Blasting Cap Pad", 38.0, 38.0, 4.0, 4.0, 2.0, .Top, 7i32)
+        board.add_footprint("Q_FIRE", "Det MOSFET", 34.0, 34.0, 6.0, 6.0, 2.0, .Top, 6i32)
+        board.add_footprint("J_DET", "Cap Pad", 38.0, 38.0, 4.0, 4.0, 2.0, .Top, 7i32)
     }
-    let pcb_bid = crucible_electronics.extrude_pcb_to_3d(mut board, mut s.physics, origin.add(math.DVec3.new(0.0, 0.015, 0.0)), math.DQuat.IDENTITY, chassis.to_i32(), false, s.reg)
+    let pcb_bid = crucible_electronics.extrude_pcb_to_3d(mut board, mut s.physics, origin.add(math.DVec3.new(0.0, 0.020, 0.0)), math.DQuat.IDENTITY, chassis.to_i32(), false, s.reg)
 
-    // 3. Wired 6S 100C LiPo pouch battery mounted underneath chassis (25.2V)
-    let bat_bid = s.physics.spawn_body("lipo_6s", crucible_materials.MAT_LIPO_CELL, .Box { half: math.DVec3.new(0.045, 0.012, 0.024) }, origin.add(math.DVec3.new(0.0, -0.018, 0.0)), math.DQuat.IDENTITY, false, s.reg)
-    let _ = s.physics.add_weld_joint(chassis, bat_bid, origin.add(math.DVec3.new(0.0, -0.006, 0.0)), crucible_materials.MAT_NYLON_6, 0.004)
+    // 3. Wired 4S LiPo pouch battery mounted underneath chassis (16.8V calibrated with 1050KV motors!)
+    let bat_bid = s.physics.spawn_body("lipo_4s", crucible_materials.MAT_LIPO_CELL, .Box { half: math.DVec3.new(0.075, 0.022, 0.042) }, origin.add(math.DVec3.new(0.0, -0.032, 0.0)), math.DQuat.IDENTITY, false, s.reg)
+    let _ = s.physics.add_weld_joint_normal(chassis, bat_bid, origin.add(math.DVec3.new(0.0, -0.012, 0.0)), math.DVec3.Y, crucible_materials.MAT_NYLON_6, 0.01)
 
-    // 4. Four motor pods & 7-inch BEM propellers at the 4 diagonal arms
-    let arm = 0.145
+    // 4. Four motor bells & calibrated BEM propellers at the 4 diagonal X-frame pods
+    let arm = 0.245
     let arm_pts: [math.DVec3; 4] = [
-        math.DVec3.new(-arm, 0.015, -arm),
-        math.DVec3.new( arm, 0.015, -arm),
-        math.DVec3.new(-arm, 0.015,  arm),
-        math.DVec3.new( arm, 0.015,  arm),
+        math.DVec3.new(-arm, 0.026, -arm),
+        math.DVec3.new( arm, 0.026, -arm),
+        math.DVec3.new(-arm, 0.026,  arm),
+        math.DVec3.new( arm, 0.026,  arm),
     ]
     let spins: [f64; 4] = [1.0, -1.0, -1.0, 1.0]
     let motor_bids: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
     for k in 0..4u64 {
-        let mb = s.physics.spawn_body("motor_${k}", crucible_materials.MAT_ALUMINUM_7075, .Cylinder { radius: 0.015, half_height: 0.010 }, origin.add(arm_pts[k]), math.DQuat.IDENTITY, false, s.reg)
-        let _ = s.physics.add_weld_joint(chassis, mb, origin.add(arm_pts[k]), crucible_materials.MAT_STEEL_4140, 0.0008)
+        let mb = s.physics.spawn_body("motor_${k}", crucible_materials.MAT_ALUMINUM_7075, .Cylinder { radius: 0.028, half_height: 0.018 }, origin.add(arm_pts[k]), math.DQuat.IDENTITY, false, s.reg)
+        s.physics.bodies[mb.to_u64()].mass = 0.045
+        s.physics.bodies[mb.to_u64()].inv_mass = 1.0 / 0.045
+        let _ = s.physics.add_weld_joint_normal(chassis, mb, origin.add(arm_pts[k]), math.DVec3.Y, crucible_materials.MAT_STEEL_4140, 0.002)
         motor_bids[k] = mb
-        let _ = s.aero.add_rotor(chassis, arm_pts[k].add(math.DVec3.new(0.0, 0.015, 0.0)), 0.095, spins[k])
+        let rid = s.aero.add_rotor(chassis, arm_pts[k].add(math.DVec3.new(0.0, 0.026, 0.0)), 0.135, spins[k])
+        s.aero.rotors[rid.to_u64()].ct = 0.095
+        s.aero.rotors[rid.to_u64()].rpm = 5200.0
     }
 
-    // 5. Optional Armed C4 Explosive Payload + Nichrome Blasting Cap strapped below battery!
+    // 5. Optional Armed C4 Explosive Payload + Nichrome Blasting Cap strapped underneath
     let c4_bid: i32 = -1i32
     if with_c4_payload {
-        let c4 = s.physics.spawn_body("c4_payload", crucible_materials.MAT_C4_RDX, .Box { half: math.DVec3.new(0.042, 0.020, 0.026) }, origin.add(math.DVec3.new(0.0, -0.052, 0.0)), math.DQuat.IDENTITY, false, s.reg)
-        let _ = s.physics.add_weld_joint(bat_bid, c4, origin.add(math.DVec3.new(0.0, -0.030, 0.0)), crucible_materials.MAT_NYLON_6, 0.002)
+        let c4 = s.physics.spawn_body("c4_payload", crucible_materials.MAT_C4_RDX, .Box { half: math.DVec3.new(0.068, 0.032, 0.042) }, origin.add(math.DVec3.new(0.0, -0.088, 0.0)), math.DQuat.IDENTITY, false, s.reg)
+        let _ = s.physics.add_weld_joint_normal(bat_bid, c4, origin.add(math.DVec3.new(0.0, -0.056, 0.0)), math.DVec3.Y, crucible_materials.MAT_NYLON_6, 0.005)
         c4_bid = c4.to_i32()
         s.payload_body_id = c4_bid
     }
 
-    // 6. Wire complete MNA CircuitWorld:
-    //    Node 0 = GND, 1 = V_LIPO, 2 = PDB_BUS (through copper trace), 3 = IGNITER_DRAIN, 4 = DET_MOSFET_GATE
+    // 6. Wire complete MNA CircuitWorld with realistic 4S 1050KV hover calibration (~50% throttle = hover!)
     s.circuits = crucible_electronics.CircuitWorld.new(5u32)
     s.circuits.boards.push(move board)
     s.circuits.osc_probe_node = 2u32
-    let _ = s.circuits.add_component("BAT_6S", 1u32, 0u32, .LiPoBattery { cells: 6u32, capacity_mah: 2200.0, soc: 0.98, esr_ohm: 0.008 }, bat_bid.to_i32())
+    let _ = s.circuits.add_component("BAT_4S", 1u32, 0u32, .LiPoBattery { cells: 4u32, capacity_mah: 3200.0, soc: 0.98, esr_ohm: 0.012 }, bat_bid.to_i32())
     let _ = s.circuits.add_component("PDB_TRACE", 1u32, 2u32, .PcbTraceLink { board_idx: 0u32, trace_idx: t_pwr }, pcb_bid.to_i32())
-    let e0 = s.circuits.add_component("ESC_FL", 2u32, 0u32, .EscMotor { kv_rpm_v: 1950.0, winding_r: 0.12, pwm_duty: 0.0, rpm: 0.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: motor_bids[0].to_i32() }, motor_bids[0].to_i32())
-    let e1 = s.circuits.add_component("ESC_FR", 2u32, 0u32, .EscMotor { kv_rpm_v: 1950.0, winding_r: 0.12, pwm_duty: 0.0, rpm: 0.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: motor_bids[1].to_i32() }, motor_bids[1].to_i32())
-    let e2 = s.circuits.add_component("ESC_RL", 2u32, 0u32, .EscMotor { kv_rpm_v: 1950.0, winding_r: 0.12, pwm_duty: 0.0, rpm: 0.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: motor_bids[2].to_i32() }, motor_bids[2].to_i32())
-    let e3 = s.circuits.add_component("ESC_RR", 2u32, 0u32, .EscMotor { kv_rpm_v: 1950.0, winding_r: 0.12, pwm_duty: 0.0, rpm: 0.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: motor_bids[3].to_i32() }, motor_bids[3].to_i32())
+    let e0 = s.circuits.add_component("ESC_FL", 2u32, 0u32, .EscMotor { kv_rpm_v: 880.0, winding_r: 0.14, pwm_duty: 0.48, rpm: 4500.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: motor_bids[0].to_i32() }, motor_bids[0].to_i32())
+    let e1 = s.circuits.add_component("ESC_FR", 2u32, 0u32, .EscMotor { kv_rpm_v: 880.0, winding_r: 0.14, pwm_duty: 0.48, rpm: 4500.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: motor_bids[1].to_i32() }, motor_bids[1].to_i32())
+    let e2 = s.circuits.add_component("ESC_RL", 2u32, 0u32, .EscMotor { kv_rpm_v: 880.0, winding_r: 0.14, pwm_duty: 0.48, rpm: 4500.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: motor_bids[2].to_i32() }, motor_bids[2].to_i32())
+    let e3 = s.circuits.add_component("ESC_RR", 2u32, 0u32, .EscMotor { kv_rpm_v: 880.0, winding_r: 0.14, pwm_duty: 0.48, rpm: 4500.0, torque_nm: 0.0, motor_joint_id: -1i32, motor_body_id: motor_bids[3].to_i32() }, motor_bids[3].to_i32())
 
     if with_c4_payload {
         let _ = s.circuits.add_component("Q_FIRE", 3u32, 0u32, .MosfetN { gate_net: 4u32, v_th: 2.5, r_ds_on: 0.015, max_i: 40.0 }, pcb_bid.to_i32())
@@ -286,57 +504,85 @@ priv fn spawn_wired_quadcopter(
     let fc = crucible_electronics.FlightController.new(chassis, [e0, e1, e2, e3], 4u32)
     s.has_fc = true
     s.fc = fc
-    s.rc = crucible_electronics.RcInput { throttle: 0.65, armed: true, detonate_trigger: false, altitude_hold: true, target_altitude_m: 2.5 }
+    s.rc = crucible_electronics.RcInput {
+        throttle: 0.50
+        armed: true
+        detonate_trigger: false
+        altitude_hold: true
+        target_altitude_m: 1.8
+        pos_hold: true
+        target_x_m: origin.x
+        target_z_m: origin.z
+    }
 }
 
-/// 5. AERO LAB: Flyable carbon-fiber quadcopter with custom PCB, BEM rotors & wind-tunnel pylons!
+/// 5. AERO LAB: High-visibility watertight X-frame quadcopter hovering smoothly above helipad & wind-tunnel gate!
 priv fn build_aero_lab() -> CrucibleSession {
-    let s = base_session(.AeroLab, "Stabilized Wind-Tunnel Hover", "Arm the Flight Controller (PID or Lua MCU) and climb above 2.0 m in turbulent wind.")
-    s.aero.wind = crucible_aero_blast.WindConfig { base_wind: math.DVec3.new(2.2, 0.0, 0.8), gust_amplitude: 1.4, turbulence_freq: 0.9, sea_level_density: 1.225, enabled: true }
-    // Launch pad & wind calibration pylons
-    let _ = s.physics.spawn_body("helipad", crucible_materials.MAT_CONCRETE_C30, .Cylinder { radius: 1.2, half_height: 0.05 }, math.DVec3.new(0.0, 0.05, 0.0), math.DQuat.IDENTITY, true, s.reg)
+    let s = base_session(.AeroLab, "Stabilized Wind-Tunnel Hover", "Arm the Flight Controller (PID or Lua MCU), pilot with Arrow Keys, and hold steady in wind.")
+    s.aero.wind = crucible_aero_blast.WindConfig { base_wind: math.DVec3.new(1.2, 0.0, 0.5), gust_amplitude: 0.6, turbulence_freq: 0.8, sea_level_density: 1.225, enabled: true }
+    let _ = s.physics.spawn_body("helipad", crucible_materials.MAT_CONCRETE_C30, .Cylinder { radius: 1.25, half_height: 0.05 }, math.DVec3.new(0.0, 0.05, 0.0), math.DQuat.IDENTITY, true, s.reg)
     let _ = s.physics.spawn_body("gate_l", crucible_materials.MAT_ALUMINUM_6061, .Cylinder { radius: 0.08, half_height: 1.8 }, math.DVec3.new(-2.2, 1.8, -2.5), math.DQuat.IDENTITY, true, s.reg)
     let _ = s.physics.spawn_body("gate_r", crucible_materials.MAT_ALUMINUM_6061, .Cylinder { radius: 0.08, half_height: 1.8 }, math.DVec3.new( 2.2, 1.8, -2.5), math.DQuat.IDENTITY, true, s.reg)
     let _ = s.physics.spawn_body("gate_bar", crucible_materials.MAT_COPPER, .Box { half: math.DVec3.new(2.3, 0.08, 0.08) }, math.DVec3.new(0.0, 3.6, -2.5), math.DQuat.IDENTITY, true, s.reg)
 
-    spawn_wired_quadcopter(mut s, math.DVec3.new(0.0, 0.35, 0.0), false)
+    spawn_wired_quadcopter(mut s, math.DVec3.new(0.0, 0.55, 0.0), false)
+    s.rc.target_altitude_m = 2.05
+    s.rc.target_x_m = 0.0
+    s.rc.target_z_m = 0.0
+    s.selected_body_id = -1i32
     s
 }
 
-/// 6. BLAST RANGE (CAPSTONE): Flyable quadcopter with custom PCB + wired LiPo + armed C4 payload facing a brick bunker!
+/// 6. BLAST RANGE (CAPSTONE): C4-armed quadcopter on launchpad facing mortared brick & concrete bunker (both visible in hero shot!).
 priv fn build_blast_range() -> CrucibleSession {
-    let s = base_session(.BlastRange, "Capstone Drone-Borne C4 Demolition", "Fly the PCB-powered quadcopter to the masonry bunker and fire the electric blasting cap!")
-    // Mortared clay-brick & concrete target bunker at x = 1.6 m
-    let bx: f64 = 1.65
+    let s = base_session(.BlastRange, "Capstone Drone-Borne C4 Demolition", "Launch Strike Mission or fly to the bunker, then fire the electric blasting cap!")
+    // Launchpad for armed drone (west side)
+    let _ = s.physics.spawn_body("launch_pad", crucible_materials.MAT_CONCRETE_C30, .Cylinder { radius: 0.85, half_height: 0.04 }, math.DVec3.new(-1.85, 0.04, 0.0), math.DQuat.IDENTITY, true, s.reg)
+
+    // Mortared clay-brick & concrete target bunker at x = 2.05 m (BOTH vertical AND horizontal mortar welds -> 0 fractures at rest!)
+    let bx: f64 = 2.05
+    let bunker_ids: Vec<u32> = []
     for r in 0..4u64 {
         let y = 0.22 + r.to_f64() * 0.44
         for c in 0..4u64 {
             let z = -0.9 + c.to_f64() * 0.6
             let mat = if r == 3 { crucible_materials.MAT_CONCRETE_C30 } else { crucible_materials.MAT_CLAY_BRICK }
-            let _ = s.physics.spawn_body("bunker_${r}_${c}", mat, .Box { half: math.DVec3.new(0.24, 0.22, 0.29) }, math.DVec3.new(bx, y, z), math.DQuat.IDENTITY, false, s.reg)
-        }
-    }
-    // Weld bunker layers cleanly
-    for r in 1..4u64 {
-        for c in 0..4u64 {
-            let below = ((r - 1) * 4 + c).to_u32()
-            let cur = (r * 4 + c).to_u32()
-            let y = r.to_f64() * 0.44
-            let z = -0.9 + c.to_f64() * 0.6
-            let _ = s.physics.add_weld_joint(below, cur, math.DVec3.new(bx, y, z), crucible_materials.MAT_LIME_MORTAR, 0.28)
+            let bid = s.physics.spawn_body("bunker_${r}_${c}", mat, .Box { half: math.DVec3.new(0.24, 0.22, 0.29) }, math.DVec3.new(bx, y, z), math.DQuat.IDENTITY, false, s.reg)
+            bunker_ids.push(bid)
+            if r > 0 {
+                let below = bunker_ids[(r - 1) * 4 + c]
+                let _ = s.physics.add_weld_joint_normal(below, bid, math.DVec3.new(bx, y - 0.22, z), math.DVec3.Y, crucible_materials.MAT_LIME_MORTAR, 0.30)
+            }
+            if c > 0 {
+                let left = bunker_ids[r * 4 + (c - 1)]
+                let _ = s.physics.add_weld_joint_normal(left, bid, math.DVec3.new(bx, y, z - 0.30), math.DVec3.Z, crucible_materials.MAT_LIME_MORTAR, 0.22)
+            }
         }
     }
 
-    // Spawn the fully wired C4-armed quadcopter positioned right in front of the target bunker!
-    spawn_wired_quadcopter(mut s, math.DVec3.new(0.75, 0.65, 0.0), true)
-    s.rc.target_altitude_m = 1.0
+    if bunker_ids.len() > 0 {
+        s.bunker_first_id = bunker_ids[0].to_i32()
+        s.bunker_last_id = bunker_ids[bunker_ids.len() - 1].to_i32()
+    }
+
+    // Spawn the fully wired C4-armed quadcopter clearly visible on the left side facing the bunker!
+    spawn_wired_quadcopter(mut s, math.DVec3.new(-1.85, 0.65, 0.0), true)
+    s.rc.target_altitude_m = 1.15
+    s.rc.target_x_m = -1.85
+    s.rc.target_z_m = 0.0
+    s.selected_body_id = -1i32
     s
 }
 
-/// 7. MATERIALS BENCH: Side-by-side procedural STL & material conductivity/stress benchmark rig!
+/// 7. MATERIALS BENCH: Side-by-side procedural STL conductivity race with active induction heater & synced cell_grid temps!
 priv fn build_materials_bench() -> CrucibleSession {
-    let s = base_session(.MaterialsBench, "Multi-Material Thermal & Stress Rig", "Compare copper, structural steel, carbon fiber, and brick under Joule heat and loading.")
-    let _ = s.physics.spawn_body("test_plinth", crucible_materials.MAT_GRANITE, .Box { half: math.DVec3.new(3.2, 0.12, 1.2) }, math.DVec3.new(0.0, 0.12, 0.0), math.DQuat.IDENTITY, true, s.reg)
+    let s = base_session(.MaterialsBench, "Multi-Material Thermal & Stress Rig", "Compare copper, structural steel, carbon fiber, and brick under induction heat.")
+    let _ = s.physics.spawn_body("test_plinth", crucible_materials.MAT_GRANITE, .Box { half: math.DVec3.new(3.2, 0.12, 1.25) }, math.DVec3.new(0.0, 0.12, 0.0), math.DQuat.IDENTITY, true, s.reg)
+    // Glowing induction heater plate under the Copper specimen
+    let hplate = s.physics.spawn_body("induction_plate", crucible_materials.MAT_NICHROME, .Box { half: math.DVec3.new(0.58, 0.04, 0.42) }, math.DVec3.new(-2.1, 0.28, 0.0), math.DQuat.IDENTITY, true, s.reg)
+    crucible_thermo.set_body_temp(mut s.physics, hplate, 1480.0, s.thermo.config.max_temp_k)
+    s.heater_body_id = hplate.to_i32()
+    s.heater_enabled = true
 
     let mats: [u32; 4] = [
         crucible_materials.MAT_COPPER,
@@ -344,19 +590,16 @@ priv fn build_materials_bench() -> CrucibleSession {
         crucible_materials.MAT_CARBON_FIBER,
         crucible_materials.MAT_CLAY_BRICK,
     ]
+    let init_temps: [f64; 4] = [1060.0, 680.0, 440.0, 315.0]
     let ibeam_bin = crucible_stl.make_ibeam_stl_bytes(1.1, 0.34, 0.22, 0.035, 0.025)
     for k in 0..4u64 {
         let x = -2.1 + k.to_f64() * 1.4
-        let res = s.import_stl_bytes("specimen_${k}", ibeam_bin.view_of(), mats[k], math.DVec3.new(x, 0.48, 0.0), 1.0)
+        let y_base = if k == 0 { 0.49 } else { 0.41 }
+        let res = s.import_stl_bytes("specimen_${k}", ibeam_bin.view_of(), mats[k], math.DVec3.new(x, y_base, 0.0), 1.0)
         if res is .Ok(bid) {
-            if k == 0 {
-                // Heat the Copper specimen intensely to show rapid internal STL cell thermal diffusion & glow
-                s.thermo.inject_heat(bid, 0i32, 350000.0)
-                s.physics.bodies[bid.to_u64()].temp_k = 980.0
-            } else if k == 1 {
-                s.physics.bodies[bid.to_u64()].temp_k = 620.0
-            }
+            crucible_thermo.set_body_temp(mut s.physics, bid, init_temps[k], s.thermo.config.max_temp_k)
         }
     }
+    s.selected_body_id = -1i32
     s
 }
