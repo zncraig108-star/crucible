@@ -190,9 +190,18 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
-          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}" --strip-components=1
-          ln -sf "$HOME/.blood/toolchains/v${BLOOD_VERSION}/bin/blood" "$HOME/.blood/bin/blood"
+          TOOL_DIR="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$TOOL_DIR" "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$TOOL_DIR"
+          BLOOD_BIN="$(find "$TOOL_DIR" -maxdepth 3 -type f -name blood | head -n 1)"
+          if [ -z "$BLOOD_BIN" ]; then
+            echo "error: blood binary not found after extraction" >&2
+            find "$TOOL_DIR" -maxdepth 3 >&2
+            exit 1
+          fi
+          chmod +x "$BLOOD_BIN"
+          ln -sf "$BLOOD_BIN" "$HOME/.blood/bin/blood"
+          "$HOME/.blood/bin/blood" --version
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Fetch packages, check, and run tests
