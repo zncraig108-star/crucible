@@ -213,7 +213,9 @@ jobs:
           WGPU_PREFIX="$(dirname "$(dirname "$WGPU_SO")")"
           sudo cp -R "${WGPU_PREFIX}/include/." /usr/local/include/
           sudo cp -R "${WGPU_PREFIX}/lib/." /usr/local/lib/
+          sudo chmod -R a+rX /usr/local/include/webgpu /usr/local/lib/libwgpu_native*
           sudo ldconfig
+          export LD_LIBRARY_PATH="/usr/local/lib:${LD_LIBRARY_PATH:-}"
           export BLOOD_CC=clang-19
           blood check
           blood test --all-reaching --engine native
